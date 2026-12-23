@@ -6,15 +6,58 @@ use larp_game::settings::ScreenEffect;
 
 /// The engine's function that chooses who makes the picture as large as the screen.
 static UPSCALER: AtomicUsize = AtomicUsize::new(0);
+/// The engine's function that sizes its FidelityFX pass, and where its caps byte is.
+static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static CAPS: AtomicUsize = AtomicUsize::new(0);
+/// The title's own scale: two thirds of the output's width and height (`crate::scale`).
+const TWO_THIRDS: f32 = f32::from_bits(0x3F2A_AAAB);
 
-/// On the smaller console it chooses a program (7) of which there is only the console's. The engine's own (6) does it then.
+/// The pick with DLSS answering it, or without: on the smaller console the engine chooses a program (7) of which there is only
+/// the console's, so where DLSS does not answer the engine's own (6) does it then; where DLSS answers, its own pick (6) becomes
+/// FidelityFX (7) under the same condition on the caps (0x40) as its smaller-console branch, the caps read after the call (the
+/// engine fills them on first use).
+fn map_mode(picked: u32, caps: u8, dlss: bool) -> u32 {
+    if dlss {
+        if picked == 6 && caps & 0x40 != 0 { 7 } else { picked }
+    } else if picked == 7 {
+        6
+    } else {
+        picked
+    }
+}
+
 extern "system" fn upscaler() -> u32 {
     // SAFETY: the function whose place this took.
     let engine: extern "system" fn() -> u32 = unsafe { std::mem::transmute(UPSCALER.load(Acquire)) };
-    match engine() {
-        7 => 6,
-        other => other,
+    let picked = engine();
+    let at = CAPS.load(Relaxed);
+    // SAFETY: the engine's caps byte in its image, filled by the call just made.
+    let caps = if at == 0 { 0 } else { unsafe { (at as *const u8).read_volatile() } };
+    map_mode(picked, caps, crate::render::dlss::active())
+}
+
+/// In place of `frame_upscaler_fsr_render_size`: the function itself first, then, where DLSS answers, our render size over its
+/// results. On a device that is not a smaller console the function gives the output size, which no state of the title renders at;
+/// DLSS renders at the title's own two thirds until `UpscalerScale` is wired, the sizes its targets already have.
+extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+    let at = RENDER_SIZE.load(Acquire);
+    if at == 0 {
+        return out_height;
     }
+    // SAFETY: the function whose place this took, with the caller's pointers.
+    let original: Original = unsafe { std::mem::transmute(at) };
+    let answered = original(fsr, width, height, out_width, out_height);
+    if crate::render::dlss::active() && !width.is_null() && !height.is_null() {
+        let h = ((out_height as f32) * TWO_THIRDS) as i32;
+        // SAFETY: the two results the title's function has just written, ours over them.
+        unsafe {
+            width.write(((out_width as f32) * TWO_THIRDS) as i32);
+            height.write(h);
+        }
+        return h;
+    }
+    answered
 }
 
 /// So many levels coarser than the engine asks for are the textures of the files.
@@ -98,9 +141,15 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     let mode = super::known(hooks.upscaler_mode, "the choice of the upscaler")?;
     let band = super::known(hooks.stream_band, "the textures' levels")?;
     let turn = super::known(hooks.turn_limit, "the camera's turn")?;
+    CAPS.store(base + mode.caps, Relaxed);
     // SAFETY: by contract.
     unsafe {
         super::before(base, &mode.pick, upscaler as *const () as usize, &UPSCALER, "the choice of the upscaler")?;
+        // Not fatal where it cannot be placed: without it DLSS would render at the output size (DLAA), and without DLSS nothing
+        // is asked of it at all.
+        if let Err(why) = super::before(base, &mode.render_size, fsr_render_size as *const () as usize, &RENDER_SIZE, "the upscaler's render size") {
+            tracing::warn!("the engine: {why}; DLSS would render at the output size");
+        }
         larp_loader::replace(base + band.rva, band.entry, level as *const () as usize)
             .map_err(|e| format!("the engine: the textures' levels at +{:#x}: {e}", band.rva))?;
         // It holds the camera's turn between two frames down to a few degrees, so what it says of where things moved is far too little in a fast
@@ -163,6 +212,31 @@ mod tests {
         image[row(3, 0x90)] ^= 1;
         // SAFETY: as above.
         assert!(unsafe { reflections(base) }.is_err());
+    }
+
+    #[test]
+    fn the_pick_turns_to_fidelityfx_only_where_dlss_answers_and_the_caps_allow() {
+        // (Without DLSS a console-only pick never stands, as before.)
+        assert_eq!([map_mode(7, 0x40, false), map_mode(6, 0x40, false), map_mode(2, 0x40, false)], [6, 6, 2]);
+        assert_eq!([map_mode(6, 0x40, true), map_mode(6, 0, true), map_mode(7, 0, true), map_mode(2, 0x40, true)], [7, 6, 7, 2]);
+    }
+
+    #[test]
+    fn the_render_size_is_the_engines_where_dlss_does_not_answer() {
+        extern "system" fn original(_fsr: usize, w: *mut i32, h: *mut i32, ow: i32, oh: i32) -> i32 {
+            // SAFETY: the test's own two numbers.
+            unsafe {
+                w.write(ow);
+                h.write(oh);
+            }
+            oh
+        }
+        RENDER_SIZE.store(original as *const () as usize, Release);
+        let (mut w, mut h) = (0, 0);
+        // (No settings and no NGX in a test: DLSS does not answer, and the engine's size stands untouched.)
+        assert_eq!(fsr_render_size(0, &mut w, &mut h, 2560, 1440), 1440);
+        assert_eq!((w, h), (2560, 1440));
+        RENDER_SIZE.store(0, Release);
     }
 
     #[test]

@@ -28,6 +28,8 @@ use super::present::FrameEnd;
 use super::screen::Screen;
 use super::recorder::{Inbox, Recorder, Renderer, Said, Work, waiting};
 use super::sheet::Sheets;
+use super::textures::Tex;
+use windows::core::Interface as _;
 use super::stock::Stock;
 use super::submit::Submission;
 use super::tokens::{Kept, Left};
@@ -160,6 +162,86 @@ fn with(ctx: usize, compute: bool, what: &'static str, f: impl FnOnce(&mut Recor
     if done.is_err() {
         s.panicked(what);
     }
+}
+
+/// Evaluates DLSS for one dispatch of the title's FidelityFX pass ([`super::dlss`]), on the calling thread's recorder, in a list
+/// of ours by itself at that point of the frame ([`Recorder::aside`]). The textures the title named are found and checked here:
+/// the colour, depth and motion vectors at the render size, the output at the upscale size, each without samples. An error says
+/// why it could not be evaluated; the caller ([`super::dlss::dispatch`]) then leaves the output as it was and latches DLSS off.
+pub(super) fn dlss_evaluate(ask: super::dlss::Ask) -> Result<(), String> {
+    let Some(s) = STATE.get() else { return Err("DLSS: the renderer is not installed".into()) };
+    let ctx = s.frame_end.context();
+    if ctx == 0 {
+        return Err("DLSS: the thread that dispatched has no graphics context".into());
+    }
+    let mut outcome: Option<Result<(), String>> = None;
+    with(ctx, false, "DLSS evaluate", |r| {
+        // SAFETY: this thread has the context, as at the frame's end; the recorder is its.
+        outcome = Some(unsafe { dlss_in(r, &ask) });
+    });
+    outcome.unwrap_or_else(|| Err("DLSS: the recorder of this context is busy".into()))
+}
+
+/// The work of [`dlss_evaluate`], with a recorder in hand.
+///
+/// # Safety
+/// The recorder's context is the calling thread's, as [`Recorder::begin`] asks.
+unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String> {
+    let renderer = r.shared();
+    let tex = |object: usize, what: &str| -> Result<Arc<Tex>, String> {
+        renderer.texture(object, true).ok_or_else(|| format!("DLSS: no texture of ours for the {what}"))
+    };
+    let sized = |t: &Tex, want: [u32; 2], what: &str| -> Result<(), String> {
+        let [w, h] = want;
+        if t.title.width == u64::from(w) && t.title.height == h && t.title.samples == 1 {
+            Ok(())
+        } else {
+            Err(format!("DLSS: the {what} is {}x{} with {} samples, not {w}x{h} with one", t.title.width, t.title.height, t.title.samples))
+        }
+    };
+    let color = tex(ask.color, "colour")?;
+    sized(&color, ask.render, "colour")?;
+    let depth = tex(ask.depth, "depth")?;
+    sized(&depth, ask.render, "depth")?;
+    if !depth.depth() {
+        return Err("DLSS: what the title calls depth is no depth texture".into());
+    }
+    let vectors = tex(ask.vectors, "motion vectors")?;
+    sized(&vectors, ask.render, "motion vectors")?;
+    let output = tex(ask.output, "output")?;
+    sized(&output, ask.upscale, "output")?;
+    if output.depth() {
+        return Err("DLSS: what the title calls the output is a depth texture".into());
+    }
+    let exposure = if ask.bind_exposure && ask.exposure != 0 { Some(tex(ask.exposure, "exposure")?) } else { None };
+    let input = super::dlss::Inputs {
+        color: color.viewed(false, 0).as_raw(),
+        depth: depth.viewed(false, 0).as_raw(),
+        vectors: vectors.viewed(false, 0).as_raw(),
+        exposure: exposure.as_ref().map_or(std::ptr::null_mut(), |t| t.viewed(false, 0).as_raw()),
+        output: output.resource.as_raw(),
+        jitter: ask.jitter,
+        mv_scale: ask.mv_scale,
+        render: ask.render,
+        upscale: ask.upscale,
+        pre_exposure: ask.pre_exposure,
+        frame_ms: ask.frame_ms,
+        reset: ask.reset,
+        flags: ask.flags,
+        max_render: ask.max_render,
+        bind_exposure: ask.bind_exposure,
+        auto_exposure: ask.auto_exposure,
+    };
+    let mut textures = vec![color, depth, vectors, output];
+    textures.extend(exposure);
+    let mut evaluated = Err("DLSS: no list of ours could be had for it".to_owned());
+    // SAFETY: the caller's; the list is ours, opened by `aside`, and the textures are at home in it.
+    let ran = unsafe {
+        r.aside(&textures, |list| {
+            evaluated = super::dlss::run(list, &input);
+        })
+    };
+    if ran { evaluated } else { Err("DLSS: no list of ours could be had for it".into()) }
 }
 
 /// Runs `f` for a hook that is not about a context.
