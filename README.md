@@ -11,6 +11,10 @@ which hold the game's translated shaders. Those are game content, so they are no
 
 Build: `cargo build --release --locked -p hustler-game` (Rust 1.98.1, Visual C++ build tools). Put `hustler.exe` and `hustler_game.dll` from
 `target/release` in `bin\`, then `MAKE.cmd` makes `bin\larp.exe` from your own game, and `START.cmd` starts it.
+Also needed: Microsoft's `D3D12Core.dll`, version 1.620.2, as `bin\D3D12\D3D12Core.dll`. It is in the NuGet package `Microsoft.Direct3D.D3D12`
+(`build/native/bin/x64`).
+
+`MAKE.cmd` and `START.cmd` have not been tried from this repository yet; the source was checked to compile.
 
 Hustler makes a PC program of one title's Xbox Series executable, from a copy you supply. The title's own code runs as it is, since both machines
 have the same kind of processor. What it asked the console for is Windows code of ours: its renderer makes ordinary Direct3D 12 calls, and its
