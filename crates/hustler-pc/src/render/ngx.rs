@@ -8,8 +8,8 @@
 //! Loading is all this is. What the capability parameters say of Super Resolution is kept with the core's functions in [`Ngx`], for the slice
 //! that makes a DLSS feature and evaluates it; no feature is made or evaluated here, and no setting of the player's is read here.
 
-// Nothing here is called yet: loading is deliberately not wired in this first slice. This allow goes when the slice that makes a feature
-// calls [`load`].
+// Loading is called at startup where DLSS is wanted (in `start`); making a feature and evaluating it are not called yet, so what is here for
+// that slice is still allowed to be unused until it gets there.
 #![allow(dead_code)]
 
 use std::ffi::{CStr, c_void};
@@ -423,8 +423,8 @@ fn shown(models: &[PathBuf]) -> String {
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
 
-/// NGX, once [`load`] made it ready.
-pub(crate) fn get() -> Option<&'static Ngx> {
+/// NGX, once [`load`] made it ready; none before then, or where loading failed.
+pub(crate) fn loaded() -> Option<&'static Ngx> {
     NGX.get()
 }
 

@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 
 use larp_core::Config;
+use larp_game::settings::Target;
 use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
@@ -124,6 +125,20 @@ fn game(at: &Folders) -> Result<Game, String> {
     })
 }
 
+/// Makes NGX ready where the player asked for DLSS: `upscaler = dlss` in the file, or `LARP_UPSCALER=dlss` (an environment variable wins over
+/// the file in the settings); both are the choice whose value is `1.0`. Called after the settings are loaded and the card's device is made,
+/// before anything of the title runs. Where NGX or its DLSS library cannot be loaded, that is warned of and startup goes on as it would: the
+/// title's own upscaler is the one used.
+fn load_ngx_if_dlss_wanted() {
+    if settings::wanted(Target::Upscaler) != Some(1.0) {
+        return;
+    }
+    match render::ngx::load() {
+        Ok(ngx) => tracing::info!("DLSS: NGX is ready and Super Resolution is available: {}", ngx.summary()),
+        Err(why) => tracing::warn!("DLSS: NGX could not be loaded ({why}); the title's own upscaler will be used"),
+    }
+}
+
 /// Where the game begins; nothing: this process is not for playing.
 fn set_up() -> Result<Option<usize>, String> {
     system::after_the_one_before();
@@ -163,6 +178,8 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe {
         engine::threads::recording_threads(base);
         render::card()?;
+        // (NGX, where DLSS is wanted, on the device just made and before the title runs.)
+        load_ngx_if_dlss_wanted();
         scale::install(base)?;
         hustler_sound::install(base, hustler_sound::Host::from_env())?;
         engine::install(base)?;
