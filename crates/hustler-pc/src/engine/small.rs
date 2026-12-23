@@ -9,8 +9,6 @@ static UPSCALER: AtomicUsize = AtomicUsize::new(0);
 /// The engine's function that sizes its FidelityFX pass, and where its caps byte is.
 static RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
 static CAPS: AtomicUsize = AtomicUsize::new(0);
-/// The title's own scale: two thirds of the output's width and height (`crate::scale`).
-const TWO_THIRDS: f32 = f32::from_bits(0x3F2A_AAAB);
 
 /// The pick with DLSS answering it, or without: on the smaller console the engine chooses a program (7) of which there is only
 /// the console's, so where DLSS does not answer the engine's own (6) does it then; where DLSS answers, its own pick (6) becomes
@@ -38,7 +36,9 @@ extern "system" fn upscaler() -> u32 {
 
 /// In place of `frame_upscaler_fsr_render_size`: the function itself first, then, where DLSS answers, our render size over its
 /// results. On a device that is not a smaller console the function gives the output size, which no state of the title renders at;
-/// DLSS renders at the title's own two thirds until `UpscalerScale` is wired, the sizes its targets already have.
+/// DLSS renders at the mode the player chose (`upscaler_mode`: DLAA at native to ultra performance at a third), through
+/// [`crate::render::dlss::render_size_for`], so changing the mode changes the sizes inside at the next frame reset. Where DLSS
+/// does not answer, the function's own sizes stand untouched, the title's own upscaler's included.
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     let at = RENDER_SIZE.load(Acquire);
@@ -49,10 +49,10 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     let original: Original = unsafe { std::mem::transmute(at) };
     let answered = original(fsr, width, height, out_width, out_height);
     if crate::render::dlss::active() && !width.is_null() && !height.is_null() {
-        let h = ((out_height as f32) * TWO_THIRDS) as i32;
+        let (w, h) = crate::render::dlss::render_size_for(out_width, out_height);
         // SAFETY: the two results the title's function has just written, ours over them.
         unsafe {
-            width.write(((out_width as f32) * TWO_THIRDS) as i32);
+            width.write(w);
             height.write(h);
         }
         return h;

@@ -279,6 +279,117 @@ fn sr_auto_exposure(quality: i32) -> bool {
     quality == 3
 }
 
+// ---- The render size of the mode the player chose ----------------------------------------------------------------------------------------
+
+/// Both sides of the render size are multiples of this (the old renderer's grid): targets of a half, a quarter and a sixteenth of
+/// the size round down, and the counts of tiles round up.
+const GRID: i32 = 16;
+/// The most tiles of [`GRID`] pixels a side of the render size has: past pixel 4096 the title's tiled lighting lists tile 256 of a
+/// row as tile 0 of another, so nothing there is lit.
+const MAX_TILES: i32 = 256;
+
+/// What `upscaler_mode` asks for: native 1.0 (DLAA), ultra quality 0.77, quality 2/3, balanced 0.58, performance 0.5, ultra
+/// performance 1/3 (`larp-game`'s choices, whose values are the scales). None set: the title's own two thirds, as DLSS had it
+/// before the modes were wired.
+fn wanted_scale() -> f64 {
+    match crate::settings::wanted(Target::UpscalerScale) {
+        Some(scale) if scale.is_finite() && (0.2..=1.0).contains(&scale) => scale,
+        _ => 2.0 / 3.0,
+    }
+}
+
+/// `scale`, or the largest one that keeps both sides of the render size within [`MAX_TILES`]: one scale for the two, so the
+/// picture keeps its shape (the old renderer's limit).
+fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
+    let longest = f64::from(width.max(height).max(1));
+    scale.min(f64::from(MAX_TILES * GRID) / longest)
+}
+
+/// Each side `scale` of the output's, to the nearest line of the title's grid that is not past the output's. Native 1.0x keeps
+/// the exact output dimensions (the old renderer's rounding).
+fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    let unit = if scale == 1.0 { 1 } else { GRID };
+    let side = |output: i32| {
+        let lines = (f64::from(output) * scale / f64::from(unit) + 0.5).floor() as i32;
+        lines.min(output / unit).max(1) * unit
+    };
+    (side(width), side(height))
+}
+
+/// Render sizes asked of NGX, by (output, scale): the optimal-settings question is not one to ask at every frame reset a second
+/// time for the same sizes.
+static SIZES: Mutex<Vec<((i32, i32, u32), (i32, i32))>> = Mutex::new(Vec::new());
+
+/// The render sizes NGX recommends for an output of `out` at `quality`, by its optimal settings: none where the core offers no
+/// such function, the call fails, or it answers nothing we can read. The parameter names are NGX's (`OutWidth`/`OutHeight` and
+/// `PerfQualityValue` in, `OptimalSettings.InWidth`/`InHeight` out); a core that knows them under other names answers nothing
+/// readable here and the caller falls back to its own sizes.
+fn optimal_size(out: [u32; 2], quality: i32) -> Option<[u32; 2]> {
+    let ngx = ngx::loaded()?;
+    let get = ngx.optimal_settings?;
+    let _held = ngx::lock();
+    let mut params = std::ptr::null_mut();
+    // SAFETY: the export; it writes the map's pointer.
+    let result = unsafe { (ngx.allocate)(&mut params) };
+    if !ngx::succeeded(result) || params.is_null() {
+        return None;
+    }
+    let map = Map { params, layout: ngx.layout };
+    map.set_u32(c"OutWidth", out[0]);
+    map.set_u32(c"OutHeight", out[1]);
+    map.set_i32(c"PerfQualityValue", quality);
+    // SAFETY: the export, with a live map of the core's.
+    let result = unsafe { get(params) };
+    let size = if ngx::succeeded(result) {
+        match (map.get_u32(c"OptimalSettings.InWidth"), map.get_u32(c"OptimalSettings.InHeight")) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => Some([w, h]),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // SAFETY: a map from `allocate`.
+    unsafe { (ngx.destroy)(params) };
+    size
+}
+
+/// The render size for an output of `out_width` x `out_height` at the mode the player chose: NGX's recommended sizes where they
+/// say what the mode says (within a fiftieth of its scale, and never past the output; native is exactly the output), else
+/// [`scaled_size`] of the mode's scale. Asked at the title's frame resets, through its render-size function
+/// (`engine::small::fsr_render_size`), so a change of mode takes effect at the next reset, as the title's own settings do.
+/// Where DLSS does not answer nothing here is called.
+pub(crate) fn render_size_for(out_width: i32, out_height: i32) -> (i32, i32) {
+    if out_width <= 0 || out_height <= 0 {
+        return (out_width, out_height);
+    }
+    let scale = wanted_scale();
+    let key = (out_width, out_height, (scale as f32).to_bits());
+    if let Some(&(_, size)) = SIZES.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
+        return size;
+    }
+    let scaled = scaled_size(out_width, out_height, lit_scale(out_width, out_height, scale));
+    let out = [out_width as u32, out_height as u32];
+    let quality = sr_quality([scaled.0 as u32, scaled.1 as u32], out);
+    let size = optimal_size(out, quality)
+        .filter(|in_size| {
+            let fits = in_size[0] <= out[0] && in_size[1] <= out[1];
+            let says = if scale == 1.0 {
+                *in_size == out
+            } else {
+                (f64::from(in_size[0]) / f64::from(out[0]) - scale).abs() <= 0.02
+                    && (f64::from(in_size[1]) / f64::from(out[1]) - scale).abs() <= 0.02
+            };
+            fits && says
+        })
+        .map_or(scaled, |[w, h]| (w as i32, h as i32));
+    let mut sizes = SIZES.lock().unwrap_or_else(PoisonError::into_inner);
+    if sizes.len() >= 8 {
+        sizes.clear();
+    }
+    sizes.push((key, size));
+    size
+}
+
 /// `ffxDispatch`: DLSS evaluated where the title's frame stands, into the output it named. The title's own FSR shaders never run.
 pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
     if context.is_null() || desc.is_null() {
@@ -634,6 +745,22 @@ mod tests {
         assert!((halton(2, 2) - 0.25).abs() < 1e-6);
         assert!((halton(3, 2) - 0.75).abs() < 1e-6);
         assert!((halton(1, 3) - 1.0 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_modes_size_is_on_the_grid_and_within_the_lighting_limit() {
+        // (The old renderer's: native is exact, and past 4096 a side the scale is held to the most tiles the lighting lists.)
+        assert_eq!(scaled_size(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(scaled_size(2560, 1440, 2.0 / 3.0), (1712, 960));
+        assert_eq!(scaled_size(3840, 2160, 0.77), (2960, 1664));
+        assert_eq!(scaled_size(5120, 1440, lit_scale(5120, 1440, 1.0)), (4096, 1152));
+        for (w, h) in [(5120, 2160), (7680, 2160)] {
+            for scale in [1.0, 0.77, 0.58, 1.0 / 3.0] {
+                let (rw, rh) = scaled_size(w, h, lit_scale(w, h, scale));
+                assert_eq!((rw % GRID, rh % GRID), (0, 0), "{w}x{h} at {scale}: {rw}x{rh}");
+                assert!([(rw - 1) / GRID, (rh - 1) / GRID].iter().all(|&t| t < MAX_TILES), "{w}x{h} at {scale}: {rw}x{rh}");
+            }
+        }
     }
 
     #[test]
