@@ -251,7 +251,9 @@ fn tell(o: &Opt) {
     }
 }
 
-fn wanted(target: Target) -> Option<f64> {
+/// What the player wants of one thing: what an environment variable says where there is one, else what stands in the file; none where nothing
+/// is set, or the settings are not loaded yet.
+pub(crate) fn wanted(target: Target) -> Option<f64> {
     state().as_ref()?.opts.iter().find(|o| o.def.target == target)?.value()
 }
 
