@@ -97,7 +97,8 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         rsg_account::install(base)?;
         exit_game::install(base)?;
     }
-    // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
+    // (Weather is on by default unless `LARP_WEATHER_FIX=0`; rain only if asked for:
+    // `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);
     rain::install(base, weather::installed());
     tracing::info!("the engine: every change is in place");

@@ -10,9 +10,10 @@
 //! at runtime from the title's own loaded in-memory `SetEntry` / `CycleEntry` /
 //! `DayPattern` tables — no title data tables or asset strings are embedded.
 //!
-//! Opt-in: the fixes are installed only when `LARP_WEATHER_FIX=1` and this
-//! build has a weather hook table (`larp_game::hooks::Hooks::weather`). They
-//! are not installed, and no state of theirs is armed, otherwise.
+//! Enabled by default on builds with a weather hook table
+//! (`larp_game::hooks::Hooks::weather`), as in sov87's integration: set
+//! `LARP_WEATHER_FIX=0` (`off`/`false`/`no`) to leave the title exactly as it
+//! is, with none of the fixes installed and no state of theirs armed.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -1213,12 +1214,14 @@ extern "system" fn hook_update_dynamic() {
 // Installation
 // ---------------------------------------------------------------------------
 
-/// Whether `LARP_WEATHER_FIX` asks for the fixes: opt-in, only when it is `1`.
+/// Whether `LARP_WEATHER_FIX` turns the fixes off: they are on by default (as
+/// in sov87's integration), and only `0`, `off`, `false` or `no` leave the
+/// title exactly as it is.
 ///
 /// The fixes patch a module of the title in memory and arm a season sync and a
-/// watchdog of their own, so they stay off until the user asks for them.
+/// watchdog of their own, so the opt-out stays one env var away.
 fn parse_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 fn env_enabled() -> bool {
@@ -1283,7 +1286,7 @@ unsafe fn restore_code_bytes(target: usize, orig: &[u8]) {
 /// Call before the title runs.
 pub(super) fn install(base: usize) {
     if !env_enabled() {
-        tracing::debug!("weather: not installed (LARP_WEATHER_FIX=1 installs the fixes)");
+        tracing::debug!("weather: not installed (LARP_WEATHER_FIX=0 turns the fixes off)");
         return;
     }
     let Some(w) = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.weather) else {
@@ -1473,15 +1476,18 @@ mod tests {
         }
     }
 
-    /// The fixes are opt-in: unset, and everything but `1`, leaves the title
-    /// exactly as it is.
+    /// The fixes are on by default: only `0`/`off`/`false`/`no` leave the
+    /// title exactly as it is.
     #[test]
-    fn weather_fix_is_opt_in() {
-        assert!(!parse_enabled(None));
-        assert!(!parse_enabled(Some("")));
+    fn weather_fix_is_on_unless_turned_off() {
+        assert!(parse_enabled(None));
+        assert!(parse_enabled(Some("")));
         assert!(!parse_enabled(Some("0")));
         assert!(!parse_enabled(Some("off")));
-        assert!(!parse_enabled(Some("true")));
+        assert!(!parse_enabled(Some(" OFF ")));
+        assert!(!parse_enabled(Some("false")));
+        assert!(!parse_enabled(Some("no")));
+        assert!(parse_enabled(Some("true")));
         assert!(parse_enabled(Some("1")));
         assert!(parse_enabled(Some(" 1 ")));
     }
