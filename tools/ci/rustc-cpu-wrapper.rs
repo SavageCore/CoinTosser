@@ -10,10 +10,20 @@ fn main() {
     let _ = args.next();
     let rustc = args.next().expect("rustc path");
     let rest: Vec<String> = args.collect();
-    let proc_macro = rest
+    // Cargo passes long invocations through @response files on Windows, so
+    // the crate kind and the input path may only exist inside one.
+    let mut haystack: Vec<String> = rest.clone();
+    for arg in &rest {
+        if let Some(path) = arg.strip_prefix('@') {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                haystack.extend(text.split_whitespace().map(|s| s.trim_matches('"').to_string()));
+            }
+        }
+    }
+    let proc_macro = haystack
         .windows(2)
         .any(|pair| pair[0] == "--crate-type" && pair[1].starts_with("proc-macro"));
-    let build_script = rest.iter().any(|arg| arg.ends_with("build.rs"));
+    let build_script = haystack.iter().any(|arg| arg.ends_with("build.rs"));
     let mut command = Command::new(&rustc);
     if let Ok(cpu) = env::var("HUSTLER_CPU") {
         if !cpu.is_empty() && !proc_macro && !build_script {
