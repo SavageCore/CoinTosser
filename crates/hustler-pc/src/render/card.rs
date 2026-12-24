@@ -87,6 +87,16 @@ pub(super) struct Card {
 }
 
 static CARD: OnceLock<Card> = OnceLock::new();
+static DRIVER: OnceLock<u64> = OnceLock::new();
+
+/// The driver's number as NVIDIA writes it, without the point (62147 for 621.47); 0: not known.
+pub(super) fn nvidia_driver() -> u32 {
+    DRIVER.get().map_or(0, |&d| nvidia_number(d))
+}
+
+fn nvidia_number(driver: u64) -> u32 {
+    ((driver >> 16 & 0xffff) % 10 * 10_000 + (driver & 0xffff)) as u32
+}
 
 pub(super) fn get() -> Option<&'static Card> {
     CARD.get()
@@ -292,6 +302,7 @@ pub(super) fn make() -> Result<(), String> {
         };
         // SAFETY: a plain query.
         let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) } as u64;
+        let _ = DRIVER.set(driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
         let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });

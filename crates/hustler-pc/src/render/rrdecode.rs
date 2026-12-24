@@ -12,15 +12,19 @@
 //! RGBA16F textures of ours at the render size, on the `aside` list
 //! ([`super::dlss::run`]), just before the Ray Reconstruction evaluation.
 //!
-//! The hit-distance half of the shader (the bilateral/nearest/legacy fill
-//! from a snapshot of the title's TemporalResolve pass, the old renderer's
-//! `rrhit`) is ported with the shader, but Hustler has no snapshot source:
-//! that pass is identified in the old renderer by a program hash on its
-//! own D3D12 layer, which Hustler's recorder does not intercept. So here
-//! the hit input is never bound (`flags` bit 0 clear, a null view), the
-//! hit-distance output is written 0, and `DLSSD.SpecularHitDistance` is
-//! passed null where it is bound at all ([`super::dlss`]) — the old
-//! renderer's own no-hit path, which still evaluates.
+//! The shader also carries what LarpSandwich Native's `shaders/guides.hlsl`
+//! carries beyond that decode (from the old renderer's `rrhit`, `rr_layers`
+//! and `rr_raw`, GPL-3.0-or-later): the hit-distance fill from the snapshot
+//! the recorder notes at the title's TemporalResolve passes
+//! ([`super::rrhit`]), the water and glass in front of the G-buffer surface
+//! with their own rays' distances, the specular motion vectors from the
+//! last frame's camera, and the picture itself sanitised (no non-finite, no
+//! negative, nothing past 65000) for the evaluation's colour. Every extra
+//! input is optional: where [`super::rrhit::find`] has none, its slot is a
+//! null view and its flag bit clear, and the evaluation binds null there —
+//! the old renderer's own no-hit path, which still evaluates. Theirs also
+//! computes the reflected thing's own motion from the trace's hit words;
+//! here as there those words are not bound, so that term is none.
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
@@ -37,8 +41,9 @@ const GROUP: u32 = 8;
 /// Descriptor heaps in turn: one per evaluation, none rewritten while a
 /// frame in flight may still read it (the old renderer's heap ring).
 const HEAPS: usize = 16;
-/// Views in a heap: the three guides, the hit snapshot and the depth, then the four outputs.
-const VIEWS: u32 = 9;
+/// Views in a heap: the fourteen inputs (the three guides, the hit snapshot, the depth, the motion
+/// vectors, the water and glass layers with their rays, and the picture), then the six outputs.
+const VIEWS: u32 = 20;
 /// Sets of outputs kept, per render size: the current size and the one
 /// before it (a size change drops the older; lists in flight hold their
 /// own references to what they recorded).
@@ -52,8 +57,8 @@ const ENTRY: &str = "larp_rr_decode";
 const TARGET: &str = "cs_5_1";
 
 /// Hit-distance filter mode (`LARP_RR_HIT_FILTER=bilateral3|nearest|legacy`),
-/// as the old renderer reads it. Only the flag bits reach the shader here
-/// (no snapshot to filter), kept alike for when one does.
+/// as the old renderer reads it; its flag bits reach the shader, which
+/// filters the snapshot [`super::rrhit`] noted where there is one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HitFilter {
     Bilateral3 = 0,
@@ -152,13 +157,14 @@ impl RecordError {
     }
 }
 
-/// The root signature ([`ROOT`] in the old renderer): twenty root constants
-/// at `b0`, one table of SRV `t0..t4` and UAV `u0..u3`.
+/// The root signature ([`ROOT`] in the old renderer, widened as
+/// LarpSandwich Native's `guides.hlsl` widens it): forty root constants
+/// at `b0`, one table of SRV `t0..t13` and UAV `u0..u5`.
 fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let ranges = [
         D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 5,
+            NumDescriptors: 14,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
@@ -166,7 +172,7 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
         },
         D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-            NumDescriptors: 4,
+            NumDescriptors: 6,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
@@ -177,7 +183,7 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
         D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 20 },
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 40 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
@@ -245,13 +251,16 @@ fn make() -> Option<Pass> {
 }
 
 /// Our outputs at a size: albedo, normals with roughness, specular albedo
-/// (RGBA16F) and the specular hit distance (R16F), at home in COMMON
-/// between lists, as every texture of the aside list is between its turns.
+/// (RGBA16F), the specular hit distance (R16F), the specular motion vectors
+/// (RG16F) and the sanitised picture (RGBA16F), at home in COMMON between
+/// lists, as every texture of the aside list is between its turns.
 pub(crate) struct Outputs {
     pub(crate) albedo: ID3D12Resource,
     pub(crate) normal_roughness: ID3D12Resource,
     pub(crate) specular: ID3D12Resource,
     pub(crate) hit_distance: ID3D12Resource,
+    pub(crate) specular_mv: ID3D12Resource,
+    pub(crate) colour: ID3D12Resource,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -309,6 +318,8 @@ pub(crate) fn outputs_for(device: &ID3D12Device, size: [u32; 2]) -> Result<Arc<O
         normal_roughness: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
         specular: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
         hit_distance: output(device, size, DXGI_FORMAT_R16_FLOAT)?,
+        specular_mv: output(device, size, DXGI_FORMAT_R16G16_FLOAT)?,
+        colour: output(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?,
     });
     let mut kept = OUTPUTS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, already)) = kept.iter().find(|(s, _)| *s == size) {
@@ -363,24 +374,48 @@ fn camera_constants([to_view, to_clip]: &[[[f32; 4]; 4]; 2]) -> [u32; 12] {
 
 /// One guide input as the pass views it: its resource and the format to
 /// view it in.
+#[derive(Clone, Copy)]
 pub(crate) struct Input<'a> {
     pub resource: &'a ID3D12Resource,
     pub format: u32,
 }
 
+/// What [`super::rrhit::find`] left of this frame's reflections, as the
+/// pass views it: the hit snapshot (or mirror depth) with its size, the
+/// motion vectors, the water and the glass with their rays, and the
+/// water's roughness bias. Anything absent is a null view there.
+#[derive(Clone, Copy)]
+pub(crate) struct Extra<'a> {
+    pub hit: Option<Input<'a>>,
+    pub hit_size: [u32; 2],
+    pub mirror: bool,
+    pub vectors: Option<Input<'a>>,
+    pub water: Option<(Input<'a>, Input<'a>, Input<'a>)>,
+    pub water_rays: Option<Input<'a>>,
+    pub glass: Option<(Input<'a>, Input<'a>)>,
+    pub glass_rays: Option<Input<'a>>,
+    pub bias: f32,
+}
+
 /// Records the decode dispatch on `list`: the three guides bound, `depth`
-/// (where the shader reads it as a float) bound or a null view, and no hit
-/// snapshot (see the module's). The caller has the inputs in shader
+/// (where the shader reads it as a float) bound or a null view, and what
+/// [`extra`] has of the reflections (see the module's), with `colour` the
+/// picture to sanitise and `spec_mv` the specular motion vectors' words
+/// ([`super::rrhit::spec_mv_words`]). The caller has the inputs in shader
 /// resource and the outputs in unordered access, and puts the outputs in
 /// shader resource after ([`super::dlss::run`]'s turns); this leaves the
 /// list's heaps, root signature and pipeline changed, as the caller resets
 /// them for what follows.
+#[allow(clippy::too_many_arguments, reason = "one dispatch's inputs")]
 pub(crate) fn record(
     list: &ID3D12GraphicsCommandList7,
     device: &ID3D12Device,
     inputs: [Input<'_>; 3],
     outputs: &Outputs,
     depth: Option<(&ID3D12Resource, u32)>,
+    extra: Extra<'_>,
+    colour: Input<'_>,
+    spec_mv: Option<[f32; 16]>,
     planes: [f32; 2],
     depth_inverted: bool,
     camera: &[[[f32; 4]; 4]; 2],
@@ -398,14 +433,30 @@ pub(crate) fn record(
         [desc.Width as u32, desc.Height]
     };
     let heap = heap_for(device)?;
-    // No hit snapshot is bound here (see the module's): bit 0 stays clear
-    // and the hit input is a null view of a dummy format, reading zero.
-    let flags = (u32::from(depth_inverted) << 1)
+    let hit_bound = extra.hit.is_some();
+    let flags = (u32::from(hit_bound))
+        | (u32::from(depth_inverted) << 1)
         | (u32::from(depth.is_some()) << 2)
-        | ((hit_filter() as u32) << 3);
-    let mut words = [0u32; 20];
-    words[..7].copy_from_slice(&[size[0], size[1], flags, planes[0].to_bits(), planes[1].to_bits(), 0, 0]);
-    words[8..].copy_from_slice(&camera_constants(camera));
+        | ((hit_filter() as u32) << 3)
+        | (u32::from(spec_mv.is_some()) << 5)
+        | (u32::from(extra.mirror && hit_bound) << 6);
+    // (A layer is given whole or not at all, and only against a depth: as [`super::rrhit::find`] left it.)
+    let layers = if depth.is_some() {
+        (u32::from(extra.water.is_some()))
+            | (u32::from(extra.water.is_some() && extra.water_rays.is_some()) << 1)
+            | (u32::from(extra.glass.is_some()) << 2)
+            | (u32::from(extra.glass.is_some() && extra.glass_rays.is_some()) << 3)
+    } else {
+        0
+    };
+    let hit_size = if hit_bound { extra.hit_size } else { [0; 2] };
+    let mut words = [0u32; 40];
+    words[..7].copy_from_slice(&[size[0], size[1], flags, planes[0].to_bits(), planes[1].to_bits(), hit_size[0], hit_size[1]]);
+    words[8..20].copy_from_slice(&camera_constants(camera));
+    if let Some(spec_mv) = spec_mv {
+        words[20..36].copy_from_slice(&spec_mv.map(f32::to_bits));
+    }
+    (words[36], words[37]) = (layers, extra.bias.to_bits());
     let srv = |format: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT(format as i32),
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -414,6 +465,25 @@ pub(crate) fn record(
             Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
         },
     };
+    // (What is not there reads as nought, in a format of the kind the program declares.)
+    const NONE: [u32; 14] = [28, 28, 28, 10, 41, 34, 28, 41, 34, 42, 17, 34, 42, 10];
+    let depth_input = depth.map(|(resource, format)| Input { resource, format });
+    let slots: [Option<Input<'_>>; 14] = [
+        Some(inputs[0]),
+        Some(inputs[1]),
+        Some(inputs[2]),
+        extra.hit,
+        depth_input,
+        extra.vectors,
+        extra.water.map(|w| w.0),
+        extra.water.map(|w| w.1),
+        extra.water.map(|w| w.2),
+        extra.water_rays,
+        extra.glass.map(|g| g.0),
+        extra.glass.map(|g| g.1),
+        extra.glass_rays,
+        Some(colour),
+    ];
     // SAFETY: an open list of ours; views of live textures in a heap no
     // frame in flight reads (taken in turn); the inputs are in shader
     // resource and the outputs in unordered access by the caller's turns.
@@ -421,22 +491,29 @@ pub(crate) fn record(
         let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
         let cpu = heap.GetCPUDescriptorHandleForHeapStart();
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
-        for (i, input) in inputs.iter().enumerate() {
-            device.CreateShaderResourceView(Some(input.resource), Some(&srv(input.format)), at(i));
+        for (i, slot) in slots.iter().enumerate() {
+            match slot {
+                Some(input) => device.CreateShaderResourceView(Some(input.resource), Some(&srv(input.format)), at(i)),
+                None => device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(NONE[i])), at(i)),
+            }
         }
-        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32)), at(3));
-        let (depth_res, depth_fmt) = depth.map_or((None, DXGI_FORMAT_R32_FLOAT.0 as u32), |(r, f)| (Some(r.clone()), f));
-        device.CreateShaderResourceView(depth_res.as_ref(), Some(&srv(depth_fmt)), at(4));
-        let outs = [&outputs.albedo, &outputs.normal_roughness, &outputs.specular, &outputs.hit_distance];
-        for (i, out) in outs.iter().enumerate() {
+        let outs = [
+            (&outputs.albedo, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (&outputs.normal_roughness, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (&outputs.specular, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            (&outputs.hit_distance, DXGI_FORMAT_R16_FLOAT),
+            (&outputs.specular_mv, DXGI_FORMAT_R16G16_FLOAT),
+            (&outputs.colour, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        ];
+        for (i, (out, format)) in outs.iter().enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: if i == 3 { DXGI_FORMAT_R16_FLOAT } else { DXGI_FORMAT_R16G16B16A16_FLOAT },
+                Format: *format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
                 },
             };
-            device.CreateUnorderedAccessView(Some(*out), None::<&ID3D12Resource>, Some(&desc), at(5 + i));
+            device.CreateUnorderedAccessView(Some(*out), None::<&ID3D12Resource>, Some(&desc), at(14 + i));
         }
         list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.SetComputeRootSignature(&pass.root);

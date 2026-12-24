@@ -46,6 +46,7 @@ pub(crate) mod decode;
 pub(crate) mod dlss;
 pub(crate) mod hlsl;
 pub(crate) mod rrdecode;
+pub(crate) mod rrhit;
 pub(crate) mod rrmask;
 mod ends;
 pub(crate) mod engine;

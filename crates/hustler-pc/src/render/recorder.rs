@@ -580,6 +580,9 @@ pub(crate) struct Recorder {
     bound: Vec<Bound>,
     /// The engine's pipeline record of the last draw, and the program of the API object in use.
     object: usize,
+    /// A word of ours for the program that is about to run, in the place of the engine's
+    /// ([`super::rrhit::word`]).
+    word: Option<(u32, u32)>,
     program: Option<(usize, Arc<Program>)>,
     /// Runs of views put together in this list, with their raw views' shifts: by run and the tables' stamps.
     runs: Map<(usize, [u64; 4]), (u32, u32)>,
@@ -623,6 +626,41 @@ use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
 
+/// What a dispatch's program is given, for Ray Reconstruction to look at ([`super::rrhit`]).
+struct Look<'a> {
+    recorder: &'a mut Recorder,
+    roots: Roots,
+}
+
+impl Look<'_> {
+    fn says(&mut self, table: u8, record: u32) -> Option<Says> {
+        let i = self.roots.table_at(table)?;
+        // SAFETY: the tables of the dispatch this thread has just set up, and a record the engine wrote.
+        unsafe {
+            let cell = self.recorder.cell(1, i, record);
+            if cell.record == 0 { None } else { self.recorder.r.views.read(cell.record) }
+        }
+    }
+}
+
+impl super::rrhit::Given for Look<'_> {
+    fn texture(&mut self, table: u8, record: u32) -> Option<Arc<Tex>> {
+        match self.says(table, record)? {
+            Says::Shader { resource, .. } | Says::Unordered { resource, .. } if resource.what().is_some() => self.recorder.r.texture(resource.object, false),
+            _ => None,
+        }
+    }
+
+    fn constants(&mut self, table: u8, record: u32, from: u32) -> Option<[f32; 2]> {
+        let Says::Constant { address, size } = self.says(table, record)? else { return None };
+        let space = &self.recorder.r.space;
+        let mut words = [0f32; 2];
+        // SAFETY: the engine wrote those constants before it had the dispatch recorded; room for so many bytes.
+        let there = address != 0 && from + 8 <= size && unsafe { space.read(space.title_address(address) + u64::from(from), words.as_mut_ptr().cast(), 8) };
+        there.then_some(words)
+    }
+}
+
 impl Recorder {
     /// `compute_queue`: the context records for a compute queue.
     pub(crate) fn new(r: Arc<Renderer>, ctx: usize, compute_queue: bool, inbox: Arc<Inbox>) -> Result<Recorder, String> {
@@ -649,6 +687,7 @@ impl Recorder {
             targets_of: None,
             bound: Vec::new(),
             object: 0,
+            word: None,
             program: None,
             runs: Map::default(),
             copies: Map::default(),
@@ -1064,10 +1103,20 @@ impl Recorder {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
             }
-            if !self.arguments(&list, pipe, made, 0) {
+            let hash = self.program.as_ref().and_then(|(_, p)| p.compute()).unwrap_or(0);
+            self.word = super::rrhit::word(hash);
+            let there = self.arguments(&list, pipe, made, 0);
+            self.word = None;
+            if !there {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
+            }
+            if super::rrhit::notes(hash)
+                && super::dlss::watching()
+                && let Some(roots) = pipe.roots(self.ctx)
+            {
+                super::rrhit::noted(hash, &mut Look { recorder: self, roots }, super::frames::now());
             }
             self.tracker.emit(&list);
             let began = slow::begins();
@@ -1981,7 +2030,11 @@ impl Recorder {
             let mut words = [0u32; 64];
             for &(i, from) in &w.from {
                 let word = match from {
-                    Source::Constant { dword, .. } => ctx!(self, constants + 4 * dword as usize),
+                    // (The word's number is the program's own, where it reads it; the engine counts its constants from the first of them.)
+                    Source::Constant { dword, .. } => match self.word {
+                        Some((number, word)) if number == i => word,
+                        _ => ctx!(self, constants + 4 * dword as usize),
+                    },
                     Source::Table { slot, packed } => match roots.table_at(slot) {
                         Some(i) => (self.words(n, i, slot, packed, plan, &stage.halves) * 8) as u32,
                         None => {
