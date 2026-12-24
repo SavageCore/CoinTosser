@@ -2287,6 +2287,32 @@ pub(crate) mod tests {
         assert!(!these.is_empty());
     }
 
+    /// Every pipeline whose pixel program takes the player's HDR settings, on the card
+    /// (Sandwich 165078c). Adapted: this tree's `Programs` has no `code()` stage check, so a
+    /// vertex program "fits" the blit by `Programs::of` alone.
+    #[test]
+    #[ignore = "needs a pack (`HUSTLER_TEST_PACK`), with its list of pipelines beside it"]
+    fn the_programs_that_make_the_hdr_picture_are_made() {
+        let device = chosen_device(false);
+        let pack = Arc::new(Pack::open(&real()).unwrap());
+        let takes = |hash: u64| pack.find(hash, Stage::Pixel).is_some_and(|p| p.bindings.words.iter().any(|w| w.1 == Source::Other(super::super::hdr::FIRST)));
+        let all = created::pipelines(&real().with_extension("pipelines")).unwrap();
+        let of: Vec<_> = all.iter().filter(|p| p.pixel.is_some_and(takes)).collect();
+        let programs: std::collections::BTreeSet<_> = of.iter().filter_map(|p| p.pixel).collect();
+        println!("{} pipelines of {} programs", of.len(), programs.len());
+        // What brings the picture to the screen's curve: the game only makes it in HDR, so no list has it yet.
+        const LAST: u64 = 0x76cf_2130_6691_cd0c;
+        assert!(takes(LAST));
+        let with = |p: &Pipeline| Pipeline { pixel: Some(LAST), ..p.clone() };
+        let fits = |p: &Pipeline| Programs::of(&pack, p, false).is_ok();
+        let last = all.iter().filter(|p| p.vertex.is_some() && p.pixel.is_some()).map(with).find(fits).expect("a vertex program for the last one");
+        let these: Vec<(&Pipeline, bool)> = of.iter().copied().chain([&last]).map(|p| (p, false)).collect();
+        let (began, mut went) = (Instant::now(), Went::default());
+        make(&device, &pack, &these, &mut went);
+        went.print(began);
+        assert!(!these.is_empty());
+    }
+
     /// (d) All of the game's pipelines, on the software device. `HUSTLER_PART=2/10`: the second tenth; `HUSTLER_QUAD=1`: with the quad
     /// mask; `HUSTLER_KIND=compute`: those of kinds that begin so; `HUSTLER_EACH=programs`: one of each set of programs, `=states`: one of
     /// each graphics state with each set of targets a pixel program writes.

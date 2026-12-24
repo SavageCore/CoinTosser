@@ -79,11 +79,20 @@ pub(super) extern "system" fn machine(out: *mut Machine) -> *mut Machine {
     out
 }
 
-/// Whether the picture goes out in high dynamic range, and with it what the screen can do: its darkest, its brightest, and that all over. (Not yet:
-/// the window shows the ordinary picture.)
-pub(super) extern "system" fn high_range(_wish: u32, _out: *mut [f32; 3]) -> u32 {
+/// Whether the picture goes out in high dynamic range, and with it what the screen can do: its darkest, its brightest, and that all over
+/// ([`crate::render::hdr`], Sandwich 165078c).
+pub(super) extern "system" fn high_range(_wish: u32, out: *mut [f32; 3]) -> u32 {
+    const ON: u32 = 1;
     const OFF: u32 = 2;
-    OFF
+    match crate::render::hdr::range() {
+        Some(range) => {
+            if !out.is_null() {
+                let _ = put(out, range);
+            }
+            ON
+        }
+        None => OFF,
+    }
 }
 
 /// The screen stays on as long as the game runs, whether it asks for that or not.

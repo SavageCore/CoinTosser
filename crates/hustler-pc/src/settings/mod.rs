@@ -243,6 +243,8 @@ fn tell(o: &Opt) {
         // (Given to the driver at once where the device is there, else when it is made: see `render::reflex`.)
         Target::Reflex => crate::render::reflex::set_value(value),
         Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
+        Target::Hdr => crate::render::hdr::ask(value),
+        Target::HdrTonemap { field } => crate::render::hdr::ask_word(field, value),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
@@ -627,7 +629,7 @@ fn idle(of: &Setting) -> bool {
     // asks for, read at every present (`render::skodar`). Choosing Skodar
     // while the game runs is kept for the next start, as Streamline has
     // to be in before the device is made; see `choose`.)
-    later.contains(&of.target) || matches!(of.target, Hdr) || ["sync_interval", "scaling_mode"].contains(&of.key)
+    later.contains(&of.target) || ["sync_interval", "scaling_mode"].contains(&of.key)
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -1020,11 +1022,12 @@ mod tests {
 
     #[test]
     fn the_log_names_what_cannot_be_done_yet() {
-        let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
+        let text = "reflex = on\nhdr = off\nupscaler_sharpening = 0.2\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
         // (`frame_generation`/`frame_generator` are not missing any more:
         // Skodar's Streamline frame generation takes them, see `idle`.)
-        let mut want = vec!["hdr"];
+        // (`hdr` does something now: it gates `render::hdr`, see `tell`/`idle`.)
+        let mut want = vec!["upscaler_sharpening"];
         // (`ray_reconstruction` does something now too: it evaluates in `render::dlss`, see `idle`.)
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
@@ -1297,8 +1300,8 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["neural_rendering", "hdr", "sync_interval"];
-        assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
+        let nothing = ["neural_rendering", "sync_interval"];
+        assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges") && !hidden.contains(&"hdr") && !hidden.contains(&"hdr_tonemap") && !hidden.contains(&"hdr_paper_white"), "{hidden:?}");
         // (Ray Reconstruction and the Beer RR keys do something now, with RR.
         // No RR parameter at creation is theirs: see `render::dlss`.)
         assert!(!hidden.contains(&"ray_reconstruction") && !hidden.contains(&"reflection_rays") && !hidden.contains(&"beer_rr") && !hidden.contains(&"rr_raw") && !hidden.contains(&"rr_rt_blend") && !hidden.contains(&"rt_ultra"), "{hidden:?}");
