@@ -21,9 +21,14 @@
 //! `LARP_STREAMLINE_DIR`, else `streamline` beside the program (where
 //! `scripts/get-runtimes.ps1`'s Streamline component puts it):
 //! `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`,
-//! `sl.pcl.dll` and `nvngx_dlssg.dll`, NVIDIA's own files. `LARP_DLSS_PATH`
-//! is Streamline's second plugin folder, so that NGX, which Streamline sets
-//! up with its plugin folders as model folders, still finds DLSS's model.
+//! `sl.pcl.dll` and `nvngx_dlssg.dll`, NVIDIA's own files. Streamline sets
+//! NGX up with its plugin folders as model folders, so beside its own folder
+//! the folders that hold an NGX model beside the program (`dlss` first) and
+//! the folder `LARP_DLSS_PATH` names are plugin folders too: without them
+//! NGX, set up here first, does not find Super Resolution's model in `dlss`
+//! and answers "feature not found" (0xBAD00004) when the renderer's own NGX
+//! set-up asks, so DLSS Super Resolution stays off while frame generation
+//! runs.
 //! No NVIDIA binary is part of this program.
 //!
 //! Streamline is used with manual hooking: nothing of D3D12 or DXGI is hooked
@@ -241,10 +246,27 @@ fn load_and_init() -> Result<(), String> {
             SL.get_or_init(|| loaded)
         }
     };
-    let dir_wide = wide(&dir);
-    // Its own folder first, then DLSS's (the module's comment).
-    let dlss_wide = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty()).map(|p| wide(Path::new(&p)));
-    let paths: Vec<*const u16> = std::iter::once(dir_wide.as_ptr()).chain(dlss_wide.as_ref().map(|w| w.as_ptr())).collect();
+    // Its own folder first, then the folders beside the program that hold
+    // an NGX model (`dlss`, then `streamline`: [`super::ngx::model_folders`]),
+    // then the folder `LARP_DLSS_PATH` names, where it names one. Streamline
+    // sets NGX up with these plugin folders as its model folders, and the
+    // renderer's own NGX set-up then finds DLSS's model only there: with
+    // Super Resolution's model in `dlss` alone NGX answers "feature not
+    // found" (0xBAD00004) and Super Resolution stays off while frame
+    // generation runs (the module's comment).
+    let mut plugin_folders: Vec<PathBuf> = vec![dir.clone()];
+    for model in super::ngx::model_folders() {
+        if !plugin_folders.contains(&model) {
+            plugin_folders.push(model);
+        }
+    }
+    if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|p| !p.is_empty()).map(PathBuf::from)
+        && !plugin_folders.contains(&dlss)
+    {
+        plugin_folders.push(dlss);
+    }
+    let wides: Vec<Vec<u16>> = plugin_folders.iter().map(|p| wide(p)).collect();
+    let paths: Vec<*const u16> = wides.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
     let log_wide = log_dir.as_deref().map(wide);
     let features = [abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL];
