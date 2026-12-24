@@ -11,11 +11,11 @@ Native PC runner for your own Xbox Series copy of GTA VI (build 1.0.2.1). No gam
    - builds the shader pack (`render.pack`) from your game copy on this machine,
    - creates `bin\larp.exe` from the game's executable and remembers Series X/S.
    Later runs of `play.cmd` start directly. `configure.cmd` reruns the setup whenever you want to change the folder or re-fetch.
-3. The first start compiles about 100,000 graphics programs before the game begins — that takes a while once, and quitting keeps what is prepared. Later starts are fast.
+3. The first start compiles about 100,000 graphics programs before the game begins — that takes a while once, and quitting keeps what is prepared. Later starts are fast. `compile-all.cmd` does the same compile without starting the game (run it after a driver update or after moving the folder).
 
 ## Notes
 
-- Windows and your own game copy (build 1.0.2.1) are required.
+- Windows and your own game copy (build 1.0.2.1) are required. Keep Windows Developer Mode off and keep the caches (`cache\pipelines\pc` and `%LOCALAPPDATA%\D3DSCache`): Developer Mode disables the DirectX shader cache fast path.
 - DLSS Super Resolution / Ray Reconstruction, skodar frame generation and Reflex need an NVIDIA RTX card and the fetched runtimes; frame generation also needs hardware-accelerated GPU scheduling (HAGS) on.
 - F9 shows the figures (native and presented fps, render resolution); F10 is Hustler's own settings menu. Settings live in `data\7952987A\settings.ini`.
 - Included mods in `bin\mods\`: [Exit Game](https://github.com/SavageCore/larp-exit-game), [GTA+ Unlock](https://github.com/SavageCore/larp-gta-plus-unlock), [RSG Account](https://github.com/SavageCore/larp-rsg-account) and [Quicksave](https://github.com/SavageCore/larp-quicksave) (fetched from their latest releases, hash-verified). Drop your own DLLs there too.
