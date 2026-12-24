@@ -59,6 +59,11 @@ pub(crate) struct Counts {
 }
 
 impl Program {
+    /// Its compute program's hash, where it has one.
+    pub(crate) fn compute(&self) -> Option<u64> {
+        self.of.compute
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;

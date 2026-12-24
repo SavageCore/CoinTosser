@@ -53,6 +53,9 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// What leaves the reflections as their rays came, while a word of the host says so. They come after [`CODE`]'s, whose padding some of them use.
+const RAW_REFLECTIONS: &[Code] = include!("by_hash/raw_reflections.rs");
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -143,6 +146,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     code_rules_with(len, fnv, sun_tile_pack)
         .chain(water_tap_rules(len, fnv, water_taps_enabled))
+        .chain(RAW_REFLECTIONS.iter().filter(move |r| r.len == len && r.fnv == fnv))
 }
 
 fn code_rules_with(
