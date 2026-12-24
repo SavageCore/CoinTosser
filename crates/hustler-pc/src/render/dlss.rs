@@ -22,19 +22,22 @@
 //! permanent failure (no NGX Ray Reconstruction, a shader that does not compile, an evaluation NGX refuses)
 //! latches Ray Reconstruction off for the run. Super Resolution is untouched either way.
 //!
-//! What is not carried from the old renderer, stated plainly: the specular hit-distance snapshot (its
-//! TemporalResolve pass, found there by program hash on its own D3D12 layer, which Hustler does not intercept)
-//! — the decode's hit fill and its output texture are here, the input is not bound, and
-//! `DLSSD.SpecularHitDistance` is passed null, the old renderer's own no-hit path; Beer RR's raw reflections
-//! (its guide/hit trace chain overwriting the decoded specular, normals and hit distance) — the composite
-//! below still evaluates Ray Reconstruction on the decoded guides, without the raw replacement, and says so;
-//! and the fused colour sanitisation of the mask pass (the title's colour is evaluated as it stands).
+//! Beer RR's raw reflections are carried the way the old PC renderer carries them: not as an NGX parameter
+//! but by making the title trace them at the size that is drawn, every ray unless `reflection_rays = game`
+//! ([`crate::engine::reflections`], gated by [`own_rays`]). The traced reflections then stand in the colour
+//! this dispatch evaluates, over the decoded guides as before. What is not carried: the specular
+//! hit-distance snapshot (its TemporalResolve pass, found there by program hash on its own D3D12 layer,
+//! which Hustler does not intercept) — the decode's hit fill and its output texture are here, the input is
+//! not bound, and `DLSSD.SpecularHitDistance` is passed null, the old renderer's own no-hit path; the
+//! smoothing-off word its reflection programs read (a shader-level change, not made here); and the fused
+//! colour sanitisation of the mask pass (the title's colour is evaluated as it stands).
 //!
 //! Beer RR (`beer_rr = on`) composes DLSS + Ray Reconstruction + raw reflections on top of that at read time
 //! (`crate::settings`), and [`RrRawRoute`] carries its effective values here. In the old renderer none of raw
-//! reflections, the RR/RT blend or RT ultra is an NGX Ray Reconstruction parameter: raw reflections are its
-//! guide/hit chain above, the blend a shader strip it only logs at Ray Reconstruction creation, and RT ultra a
-//! denoiser preset of its own — so the parameter-level part here remains Ray Reconstruction's creation set.
+//! reflections, the RR/RT blend or RT ultra is an NGX Ray Reconstruction parameter: raw reflections are the
+//! traced-at-drawn-size chain above, the blend a shader strip it only logs at Ray Reconstruction creation, and
+//! RT ultra a denoiser preset of its own — so the parameter-level part here remains Ray Reconstruction's
+//! creation set.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -142,6 +145,15 @@ impl RrRawRoute {
 fn rr_raw_route() -> RrRawRoute {
     let on = |target: Target| crate::settings::wanted(target) == Some(1.0);
     RrRawRoute::from_effective(on(Target::BeerRr), on(Target::RrRaw), on(Target::RrRtBlend), on(Target::RtUltra))
+}
+
+/// The reflections are to be traced at the size that is drawn: DLSS answering, Ray Reconstruction wanted and
+/// not latched off, and raw reflections effectively on (Beer RR composes that on). It is the gate of
+/// `engine::reflections::size`, asked for at every dispatch (and once at the engine's install), so a change
+/// of any of those settings counts at the next dispatch; whether every ray is traced then is the
+/// `reflection_rays` setting's (`engine::reflections::ask`), picked up at the engine's next frame.
+pub(crate) fn own_rays() -> bool {
+    active() && rr_wanted() && !RR_BROKEN.load(Relaxed) && rr_raw_route().raw_reflections
 }
 
 /// Whether the recorder notes G-buffer binds now ([`RR_WATCHING`]).
@@ -1022,6 +1034,9 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     };
     let was_active = active();
     RR_WATCHING.store(rr_wanted() && was_active && !RR_BROKEN.load(Relaxed), Relaxed);
+    // (Reflections traced at the drawn size while the raw route is on, the engine's own sizes otherwise:
+    // asked for afresh here, as the old PC renderer asks at its frame reset.)
+    crate::engine::reflections::size(own_rays());
     if RR_WATCHING.load(Relaxed) {
         // Start the guide decode and mask passes compiling now: until they
         // are made a dispatch falls back to Super Resolution (the old
@@ -1546,9 +1561,10 @@ fn evaluate_sr(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs
 /// title gave one, never auto-exposure by itself ([`resolve_exposure`]'s
 /// `rr` arm, here inline: the feature's flags carry no auto-exposure).
 /// `DLSSD.SpecularHitDistance` is null: no hit snapshot is bound (see the
-/// module's), so Beer RR's raw replacement of the guides likewise does not
-/// happen here; its route is said once and evaluation proceeds on the
-/// decoded guides.
+/// module's). Where Beer RR's raw route is on, the title has traced its
+/// reflections at the size that is drawn (`engine::reflections`, asked for
+/// at the dispatch), so they stand in `input`'s colour; the route is said
+/// once and evaluation proceeds on the decoded guides over that colour.
 fn evaluate_rr(
     list: &ID3D12GraphicsCommandList7,
     ngx: &ngx::Ngx,
@@ -1563,7 +1579,8 @@ fn evaluate_rr(
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
                 beer_rr = route.beer_rr,
-                "DLSS Ray Reconstruction: Beer RR raw reflections are not carried (their guide/hit trace chain is not ported); evaluating on the decoded guides, with no specular hit distance"
+                "DLSS Ray Reconstruction: Beer RR raw reflections on: the title traces its reflections at the size that is drawn \
+                 (every ray unless reflection_rays = game); evaluating on the decoded guides over that colour, with no specular hit distance"
             );
         }
     }
@@ -1615,8 +1632,8 @@ fn evaluate_rr(
 /// Ray Reconstruction's creation parameters are exactly the old renderer's (`DLSS.Denoise.Mode`,
 /// `DLSS.Roughness.Mode`, `DLSS.Use.HW.Depth` and the preset hints — `larp-gpu` `dlss.rs` at its Ray Reconstruction
 /// branch): it sets no further NGX parameter for raw reflections, the RR/RT blend or RT ultra, which there are
-/// guide-decode/shader-level (the blend is only logged at creation). So `route` adds no parameter here either; it
-/// is logged with the feature, and the raw chain it names is the remainder the module's doc states.
+/// trace/shader-level (the blend is only logged at creation; the raw trace is `engine::reflections`). So `route`
+/// adds no parameter here either; it is logged with the feature.
 fn create(
     list: &ID3D12GraphicsCommandList7,
     ngx: &ngx::Ngx,
@@ -1680,7 +1697,7 @@ fn create(
             rr_rt_blend = route.rt_blend,
             rt_ultra = route.rt_ultra,
             "DLSS Ray Reconstruction: Beer RR route carried at creation; raw reflections, the blend and RT ultra are \
-             guide-decode/shader-level in the old renderer (the raw trace chain is not ported; see this module's doc)"
+             trace/shader-level in the old renderer (raw reflections: traced at the drawn size, see this module's doc)"
         );
     }
     tracing::info!(

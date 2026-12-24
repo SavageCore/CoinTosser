@@ -47,6 +47,8 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// How the rays of reflections find what they show, under Ray Reconstruction: 0 in the picture first (the title's way), 1 every ray traced.
+    ReflectionRays,
     /// Beer RR (Crisp Reflections): a composite toggle, 0 off, 1 on. While
     /// on, the effective upscaler is DLSS, Ray Reconstruction is on, raw
     /// reflections are on, the RR/RT blend is off and ray tracing quality
@@ -116,6 +118,7 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction | Target::BeerRr | Target::RrRaw | Target::RrRtBlend | Target::RtUltra => Some("off"),
+            Target::ReflectionRays => Some("full"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
@@ -146,6 +149,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::ReflectionRays
             | Target::BeerRr
             | Target::RrRaw
             | Target::RrRtBlend
@@ -588,6 +592,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_RT_ULTRA"),
+    },
+    Setting {
+        key: "reflection_rays",
+        page: Page::Picture,
+        label: "Reflection rays",
+        about: "How reflections are found, only with Ray Reconstruction and raw reflections on. Full traces every ray and looks best. Game looks in the picture first and traces the rest, which is faster.",
+        target: Target::ReflectionRays,
+        choices: &[c("game", 0.0), c("full", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "neural_rendering",
@@ -1096,6 +1110,19 @@ mod tests {
         assert_eq!(at("rr_raw"), at("beer_rr") + 1);
         assert_eq!(at("rr_rt_blend"), at("rr_raw") + 1);
         assert_eq!(at("rt_ultra"), at("rr_rt_blend") + 1);
+        // (The Reflection rays choice sits with them, after Ray tracing quality.)
+        assert_eq!(at("reflection_rays"), at("rt_ultra") + 1);
+        let def = SETTINGS.iter().find(|s| s.key == "reflection_rays").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::ReflectionRays);
+        assert_eq!(def.label, "Reflection rays");
+        assert_eq!(def.env, None);
+        let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("game", 0.0), ("full", 1.0)]);
+        assert_eq!(def.target.layer_default(), Some("full"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.when, When::Now);
+        assert!(lines(def.about, 74) <= 3, "{}", def.about);
     }
 
     #[test]

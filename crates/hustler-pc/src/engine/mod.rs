@@ -16,6 +16,7 @@ pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+pub(crate) mod reflections;
 mod small;
 mod tables;
 mod textures;
@@ -77,6 +78,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         tables::install(base, hooks)?;
         textures::install(base)?;
         small::install(base, hooks)?;
+        reflections::install(base)?;
         jobs::install(base)?;
         order::install(base, hooks)?;
         effects::install(base)?;
