@@ -128,7 +128,8 @@ fn mod_dirs() -> Vec<PathBuf> {
 }
 
 /// Loads the `.dll` and `.asi` mods ([`mod_dirs`], [`load_folders`]), unless
-/// `LARP_NO_MODS=1`.
+/// `LARP_NO_MODS=1`. DLLs named by `LARP_LOAD_DLLS`/`VICTORY_LOAD_DLLS`
+/// (the VIrage benchmark harness puts its recorder there) load first.
 pub fn load_mods() {
     if std::env::var("LARP_ULTRAWIDE").is_ok_and(|v| v.trim() == "1") {
         tracing::warn!("mods: pictures wider than 16:9 (LARP_ULTRAWIDE=1) are not there yet in this program");
@@ -147,6 +148,14 @@ pub fn load_mods() {
                 Ok(()) => tracing::info!(path = %sdl.display(), "SDL3 loaded for mods"),
                 Err(code) => tracing::warn!(path = %sdl.display(), error = code, "SDL3 failed to load"),
             }
+        }
+    }
+    // DLLs a harness named by environment, loaded before the folder mods: the VIrage
+    // benchmark recorder (`LARP_LOAD_DLLS`, also spelled `VICTORY_LOAD_DLLS` there).
+    for dll in listed_dlls() {
+        match load_library(&dll) {
+            Ok(()) => tracing::info!(path = %dll.display(), "listed DLL loaded"),
+            Err(code) => tracing::warn!(path = %dll.display(), error = code, "listed DLL failed to load"),
         }
     }
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
@@ -176,9 +185,31 @@ pub fn load_mods() {
     });
 }
 
+/// One `LARP_LOAD_DLLS`/`VICTORY_LOAD_DLLS` value as paths: `;`- or
+/// `,`-separated, blank pieces skipped.
+fn parse_listed(value: &str) -> Vec<PathBuf> {
+    value.split([';', ',']).map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect()
+}
+
+/// The DLLs named by the environment ([`parse_listed`]), de-duplicated in order.
+fn listed_dlls() -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut dlls = Vec::new();
+    for name in ["LARP_LOAD_DLLS", "VICTORY_LOAD_DLLS"] {
+        if let Ok(value) = std::env::var(name) {
+            for dll in parse_listed(&value) {
+                if seen.insert(dll.clone()) {
+                    dlls.push(dll);
+                }
+            }
+        }
+    }
+    dlls
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, load_folders};
+    use super::{ModEvent, load_folders, parse_listed};
     use std::path::PathBuf;
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
@@ -190,6 +221,17 @@ mod tests {
             |e| events.push(e),
         );
         events
+    }
+
+    #[test]
+    fn listed_dlls_split_on_semicolons_and_commas() {
+        assert_eq!(parse_listed(r"C:\bench\virage.dll"), vec![PathBuf::from(r"C:\bench\virage.dll")]);
+        assert_eq!(
+            parse_listed(r"C:\a.dll; C:\b.dll,D:\c.dll"),
+            vec![PathBuf::from(r"C:\a.dll"), PathBuf::from(r"C:\b.dll"), PathBuf::from(r"D:\c.dll")]
+        );
+        assert!(parse_listed("").is_empty());
+        assert!(parse_listed(" ; , ").is_empty());
     }
 
     #[test]
