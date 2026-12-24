@@ -3,6 +3,10 @@ resolver = "3"
 # The game on a PC: `apps/game` is the library its program begins in, `crates/hustler-*` are ours, `crates/larp-*` the neutral parts below them.
 members = [
     "apps/game",
+    "tools/pack-builder",
+    # The translator, resurrected for `pack-builder` (it was excluded with the layer above; its
+    # manifest inherits this workspace, so a path dependency from another member needs it a member).
+    "crates/larp-shader",
     "crates/hustler-*",
     "crates/larp-core",
     "crates/larp-deflate",
@@ -13,13 +17,13 @@ members = [
     "crates/larp-pe",
     "crates/larp-tracy",
 ]
-# What ran this game before by standing in for a console. Nothing of it is compiled any more.
+# What ran this game before by standing in for a console. Nothing of it is compiled any more
+# (`larp-shader` above is the exception: the offline translator `pack-builder` reuses).
 exclude = [
     "apps/larp",
     "crates/larp-gpu",
     "crates/larp-hle",
     "crates/larp-pipeline",
-    "crates/larp-shader",
     "crates/larp-ultrawide",
 ]
 
@@ -40,6 +44,7 @@ larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-game = { path = "crates/larp-game" }
+larp-shader = { path = "crates/larp-shader" }
 larp-tracy = { path = "crates/larp-tracy" }
 larp-deflate = { path = "crates/larp-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
