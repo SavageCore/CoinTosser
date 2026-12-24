@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
 use windows::core::{Interface, PCSTR};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
@@ -691,13 +691,13 @@ impl Shared {
 
     /// A thread's work, until it is over.
     fn make_all(&self) {
-        let mut behind = false;
+        let mut behind = None;
         while let Some((made, ahead)) = self.next() {
-            if behind != ahead {
-                behind = ahead;
-                // The game's own threads go before work nobody waits for.
+            if behind != Some(ahead) {
+                behind = Some(ahead);
+                // The game's own threads go before work nobody waits for. What a frame stands still for goes before them.
                 // SAFETY: this thread's own priority.
-                let _ = unsafe { SetThreadPriority(GetCurrentThread(), if behind { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL }) };
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), if ahead { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL }) };
             }
             self.make_one(&made);
             if ahead {

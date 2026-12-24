@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::ahead::{Drawn, Wanted};
+use super::ahead::{Drawn, OFTEN, Wanted, often};
 use super::card;
 use super::compiled::{self, Compiled};
+use super::created;
 use super::device::{self, Device, Parts};
 use super::driver;
 use super::engine::Engine;
@@ -173,13 +174,19 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
     {
-        let (r, own) = (r.clone(), prepare::own_list(places));
+        let (r, own, lists) = (r.clone(), prepare::own_list(places), known(places));
         let ahead = move || {
-            r.programs.ahead(&before);
+            let there = r.programs.ahead(&before, 0);
             match driver::wake(&device) {
                 Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
                 Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
             }
+            // What others drew with and this PC has not yet: from disk now, not in the middle of a drive.
+            let all: Vec<_> = lists.iter().filter_map(|l| created::pipelines(l).ok()).flatten().collect();
+            let others = often(OFTEN, &all, &before);
+            drop(all);
+            let now = r.programs.ahead(&others, there);
+            tracing::info!("PC renderer: {there} pipelines of earlier runs are made ahead, and {} of {} that others drew with", now - there, others.len());
             let new = r.programs.keep(&own);
             if new > 0 {
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");

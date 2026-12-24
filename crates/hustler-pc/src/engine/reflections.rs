@@ -77,8 +77,13 @@ pub(crate) fn size(full: bool) {
     if base == 0 {
         return;
     }
-    // SAFETY: looked at in `install`; the engine does not read it now.
-    unsafe { write(base, full) };
+    // SAFETY: looked at in `install`; the engine does not read it now, and it makes its lists after this, on this thread.
+    unsafe {
+        write(base, full);
+        if !full {
+            apart(base);
+        }
+    }
     if FULL.swap(full, Relaxed) != full {
         tracing::info!("reflections: {}", if full { "traced at the size that is drawn" } else { "at half of each side, the engine's own" });
     }
@@ -127,6 +132,20 @@ unsafe extern "C" fn freeing(_: *mut Regs) {
     let once = unsafe { only_once(base) };
     if once > 0 && FREED.fetch_add(1, Relaxed) == 0 {
         tracing::info!("reflections: {once} of the engine's lists are freed once, not twice");
+    }
+}
+
+/// The lists of squares before and after the enlarging are two again. At full size they are one, and the engine hands what a list was to whatever
+/// makes it anew, which uses it again: they would stay one, each square written down twice in it, for both sizes. (Water was a grid of small
+/// squares, black between them, from when ray reconstruction was switched off until the game was started again.)
+///
+/// # Safety
+/// As [`only_once`].
+unsafe fn apart(base: usize) {
+    // SAFETY: by contract; the second of each pair still has what the first lets go of.
+    let parted = unsafe { only_once(base) };
+    if parted > 0 {
+        tracing::info!("reflections: {parted} of the engine's lists that were one are made anew as two");
     }
 }
 
@@ -223,6 +242,28 @@ mod tests {
             assert_eq!(only_once(base), 1);
             assert_eq!((get(LISTS[0].0), get(LISTS[0].1), get(LISTS[1].0 + 8), get(LISTS[1].1 + 8)), (0, 5, 6, 7));
             assert_eq!(only_once(base), 0);
+        }
+    }
+
+    #[test]
+    fn at_half_size_the_lists_are_two_again() {
+        let (_data, base) = program();
+        // SAFETY: all of it is in `_data`.
+        unsafe {
+            for (before, after) in LISTS {
+                for i in 0..3 {
+                    ((base + before + i * 8) as *mut u64).write(9 + i as u64);
+                    ((base + after + i * 8) as *mut u64).write(9 + i as u64);
+                }
+            }
+            apart(base);
+            for (before, after) in LISTS {
+                for i in 0..3 {
+                    // (The engine makes a new one where there is nothing; what is behind the enlarging keeps its own.)
+                    assert_eq!(((base + before + i * 8) as *const u64).read(), 0);
+                    assert_eq!(((base + after + i * 8) as *const u64).read(), 9 + i as u64);
+                }
+            }
         }
     }
 

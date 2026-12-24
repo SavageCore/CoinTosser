@@ -74,6 +74,8 @@ pub(crate) struct Counts {
     /// Draws and dispatches left out because their pipeline was not there yet, and because there never will be one.
     pub(crate) late: AtomicU64,
     pub(crate) without: AtomicU64,
+    /// Draws without their quad mask, because the pipeline for that was not there yet.
+    whole: AtomicU64,
     waited_us: AtomicU64,
 }
 
@@ -111,8 +113,11 @@ impl Programs {
     }
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
-    pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+    /// `there`: so many were asked for this way already. Returned: how many are now.
+    pub(crate) fn ahead(&self, before: &[Wanted], there: usize) -> usize {
+        let room = (self.pipelines.most() * 3 / 4).saturating_sub(there);
+        before.iter().take(room).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        there + before.len().min(room)
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -193,6 +198,11 @@ impl Programs {
         }
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
+        // Something begins to fade: until its form for that is there it is drawn whole, for a few frames, and nobody waits.
+        if quad && self.pipelines.want(&p.whole) {
+            self.counts.whole.fetch_add(1, Relaxed);
+            return Some(&p.whole);
+        }
         let began = Instant::now();
         let there = if p.window_protected() {
             // Waited for outright, in slices so a failed making still ends
@@ -234,7 +244,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good, {} whole meanwhile; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -248,6 +258,7 @@ impl Programs {
             s.failed,
             n(&c.late),
             n(&c.without),
+            n(&c.whole),
             n(&c.waited_us) / 1000,
             s.signatures,
             self.pipelines.kept(),

@@ -108,8 +108,10 @@ whenever VISE profiles are present and none matches. So after installing VISE by
   extracted), so generated frames are weakest at disocclusions.
 - The other frame-generator choices (`dlss`, `fsr`, `xess`) are visible in the menu but not wired
   in this program; Reflex 2 Frame Warp is not ported.
-- Pipelines first created in play (outside the recorded list) still compile at first use, with
-  waits up to five seconds; non-lassing-sampler pipelines are recompiled each run.
+- Pipelines first created in play (outside the recorded list and the bundled list of pipelines
+  other PCs drew with) still compile at first use, with waits up to five seconds; a fade whose
+  masked form is not ready yet draws whole meanwhile instead of waiting. Non-lassing-sampler
+  pipelines are recompiled each run.
 - `render.pipelines` is a recording, not generated locally: supply one with `--pipelines`, or the
   renderer learns its own list on this PC as it runs.
 - 8×8 blocky lamp/headlight tiles at night persist (also seen on other runners; separate issue).
