@@ -17,6 +17,8 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 //! * [`ngx`]: NVIDIA's NGX loaded, and asked whether DLSS Super Resolution is there. [`dlss`]: DLSS in the title's FidelityFX pass.
+//!   [`hlsl`]: HLSL compiled at run time, for DLSS Ray Reconstruction's guide decode ([`rrdecode`]) and mask combine
+//!   ([`rrmask`]) passes, which have no precompiled program beside them.
 //! * [`reflex`]: NVIDIA Reflex (the driver's low latency mode) through NVAPI, where the driver has it. [`skodar`]: DLSS frame
 //!   generation through NVIDIA Streamline and its proxy swap chain, where the player asked for it at the start.
 mod ahead;
@@ -42,6 +44,9 @@ pub mod rootsig;
 pub mod values;
 pub(crate) mod decode;
 pub(crate) mod dlss;
+pub(crate) mod hlsl;
+pub(crate) mod rrdecode;
+pub(crate) mod rrmask;
 mod ends;
 pub(crate) mod engine;
 mod fast;

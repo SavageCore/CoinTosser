@@ -9,19 +9,32 @@
 //! Where DLSS is not wanted, or NGX is not loaded, or anything here fails, the title keeps its own upscaler (mode 6) as it had it:
 //! the pick is only turned to 7 while [`active`], and a failure latches that off ([`BROKEN`]) so the next pick is 6 again.
 //!
-//! Ray Reconstruction (`ray_reconstruction = on`, which needs DLSS Super Resolution above) is plumbed the same way and no
-//! further, yet: NGX's Ray Reconstruction capability and library are asked for ([`super::ngx`]), the recorder notes the
-//! title's G-buffer when it binds it ([`note_targets`], by the old renderer's formats), and a dispatch that finds the
-//! guides latches Ray Reconstruction off with the reason why — the guide decode pass and the camera matrices Ray
-//! Reconstruction takes are not carried here yet — while Super Resolution below evaluates exactly as before. The setting
-//! stays idle in `crate::settings` until Ray Reconstruction actually evaluates.
+//! Ray Reconstruction (`ray_reconstruction = on`, which needs DLSS Super Resolution above) evaluates the same way
+//! where it can: NGX's Ray Reconstruction capability and library are asked for ([`super::ngx`]), the recorder notes
+//! the title's G-buffer when it binds it ([`note_targets`], by the old renderer's formats), and a dispatch records
+//! the guide decode of [`super::rrdecode`] and the mask combine of [`super::rrmask`] (both runtime-compiled HLSL,
+//! [`super::hlsl`]) on its `aside` list, then evaluates Ray Reconstruction with the decoded guides, the dispatch's
+//! depth, motion vectors, colour and exposure, the title's camera from its viewport record (the source of the
+//! constant buffer the old renderer intercepts by program hash — Hustler records no upscale dispatch to read a
+//! binding from, and `aside` puts the previous one's away; see [`camera_matrices`]) and the dispatch's masks.
+//! Anything missing — no fresh G-buffer, no camera the dispatch's own planes and field of view vouch for, a pass
+//! that could not be made — falls back to Super Resolution below for that dispatch (said once per reason), and a
+//! permanent failure (no NGX Ray Reconstruction, a shader that does not compile, an evaluation NGX refuses)
+//! latches Ray Reconstruction off for the run. Super Resolution is untouched either way.
 //!
-//! Beer RR (`beer_rr = on`) composes DLSS + Ray Reconstruction + raw reflections on top of that plumbing at read time
+//! What is not carried from the old renderer, stated plainly: the specular hit-distance snapshot (its
+//! TemporalResolve pass, found there by program hash on its own D3D12 layer, which Hustler does not intercept)
+//! — the decode's hit fill and its output texture are here, the input is not bound, and
+//! `DLSSD.SpecularHitDistance` is passed null, the old renderer's own no-hit path; Beer RR's raw reflections
+//! (its guide/hit trace chain overwriting the decoded specular, normals and hit distance) — the composite
+//! below still evaluates Ray Reconstruction on the decoded guides, without the raw replacement, and says so;
+//! and the fused colour sanitisation of the mask pass (the title's colour is evaluated as it stands).
+//!
+//! Beer RR (`beer_rr = on`) composes DLSS + Ray Reconstruction + raw reflections on top of that at read time
 //! (`crate::settings`), and [`RrRawRoute`] carries its effective values here. In the old renderer none of raw
-//! reflections, the RR/RT blend or RT ultra is an NGX Ray Reconstruction parameter: raw reflections are its guide/hit
-//! decode chain, the blend a shader strip it only logs at Ray Reconstruction creation, and RT ultra a denoiser preset
-//! of its own — so the parameter-level part here is Ray Reconstruction's existing creation set, and the rest stays
-//! pending the guide decode, with Super Resolution falling back exactly as above.
+//! reflections, the RR/RT blend or RT ultra is an NGX Ray Reconstruction parameter: raw reflections are its
+//! guide/hit chain above, the blend a shader strip it only logs at Ray Reconstruction creation, and RT ultra a
+//! denoiser preset of its own — so the parameter-level part here remains Ray Reconstruction's creation set.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -48,7 +61,7 @@ const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
-const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX DLSS create flags (`nvsdk_ngx_defs.h`).
@@ -93,6 +106,12 @@ pub(crate) fn active() -> bool {
 
 /// Ray Reconstruction failed (or is known to be unavailable) once: Super Resolution goes on without it.
 static RR_BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether Ray Reconstruction latched off ([`RR_BROKEN`]): hooks asks
+/// before resolving guides or a camera for a dispatch.
+pub(crate) fn rr_broken() -> bool {
+    RR_BROKEN.load(Relaxed)
+}
 
 /// Whether the recorder is to note the title's G-buffer binds for Ray Reconstruction ([`note_targets`]): set at a
 /// dispatch while Ray Reconstruction is wanted with DLSS and not latched off, so binds go unexamined otherwise.
@@ -154,6 +173,10 @@ pub(crate) struct Ask {
     pub(crate) planes: [f32; 2],
     /// The dispatch's vertical field of view, in radians (0x1A4).
     pub(crate) fov: f32,
+    /// The reactive mask's object (0xD8; 0: the title gave none).
+    pub(crate) reactive: usize,
+    /// The transparency-and-composition mask's object (0x108; 0: none).
+    pub(crate) transparency: usize,
 }
 
 /// One dispatch with its textures found: the card's resources DLSS reads and writes.
@@ -175,12 +198,30 @@ pub(crate) struct Inputs {
     pub(crate) max_render: [u32; 2],
     pub(crate) bind_exposure: bool,
     pub(crate) auto_exposure: bool,
-    /// The title's depth object, as named in the dispatch: what a noted G-buffer pairs by.
-    pub(crate) depth_object: usize,
-    /// The title's motion-vector object, likewise.
-    pub(crate) vectors_object: usize,
     pub(crate) planes: [f32; 2],
     pub(crate) fov: f32,
+    /// The G-buffer guides, where Ray Reconstruction is wanted and a fresh
+    /// pass wrote this dispatch's motion vectors ([`guides_for`]); none
+    /// where it is not wanted, latched off, or there are none.
+    pub(crate) guides: Option<Guides>,
+    /// `[WorldToView, ViewToClip]`, left-handed row-vector matrices, from
+    /// the title's viewport record where the dispatch's planes and field of
+    /// view vouch for it ([`camera_matrices`]); none otherwise.
+    pub(crate) camera: Option<[[[f32; 4]; 4]; 2]>,
+    /// The dispatch's reactive mask texture, where it named one that
+    /// resolves to a texture of ours.
+    pub(crate) reactive: Option<Arc<Tex>>,
+    /// The dispatch's transparency-and-composition mask texture, likewise.
+    pub(crate) transparency: Option<Arc<Tex>>,
+    /// The depth texture as a shader reads its depth (`Tex::view`'s format),
+    /// for the guide decode; 0 where it has no such view.
+    pub(crate) depth_format: u32,
+    /// The dispatch's depth texture itself, for the guide decode's view of
+    /// it (the raw `depth` pointer above is NGX's, lent).
+    pub(crate) depth_tex: Option<Arc<Tex>>,
+    /// The dispatch's colour texture itself, for the mask combiner's
+    /// firefly term.
+    pub(crate) color_tex: Option<Arc<Tex>>,
 }
 
 /// One dispatch's depth and motion vectors, kept for the present that
@@ -233,9 +274,8 @@ pub(crate) fn take_captured() -> Option<Captured> {
 // `[29, 28, 28, 28, 34, 28]` with depth — formats below — and slots 0 (diffuse albedo), 1 (normals with smoothness)
 // and 2 (specular albedo) are the guides, slot 4 the motion vectors the dispatch names. The recorder notes such a
 // bind ([`note_targets`], called in `super::recorder` where the targets are bound), and a dispatch takes the guides
-// of the fresh pass that wrote its own motion vectors and depth. What is missing in Hustler is everything after the
-// identification: the decode of the three slots into the textures Ray Reconstruction takes, and the camera matrices
-// (see [`note_rr_blocker`]).
+// of the fresh pass that wrote its own motion vectors and depth. Everything after the identification — the decode
+// of the three slots, the camera, the masks — is in [`super::rrdecode`], [`super::rrmask`] and below.
 
 /// DXGI formats of the title's deferred pass (old renderer's).
 const RGBA8_UNORM: u32 = 28;
@@ -400,11 +440,9 @@ pub(crate) struct Guides {
     pub(crate) targets: [Arc<Tex>; 3],
     /// The albedo target was bound sRGB.
     pub(crate) albedo_srgb: bool,
-    /// The albedo target's size.
-    pub(crate) size: [u32; 2],
 }
 
-fn guides_for(render: [u32; 2], vectors: usize, depth: usize) -> Result<Guides, &'static str> {
+pub(crate) fn guides_for(render: [u32; 2], vectors: usize, depth: usize) -> Result<Guides, &'static str> {
     let all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let sightings: Vec<Sighting> = all
         .iter()
@@ -415,15 +453,28 @@ fn guides_for(render: [u32; 2], vectors: usize, depth: usize) -> Result<Guides, 
     if !guides_cover(seen.sizes, render) {
         return Err("a guide is missing or smaller than the scene");
     }
-    Ok(Guides { targets: seen.guides.clone(), albedo_srgb: seen.albedo_srgb, size: seen.sizes[0] })
+    Ok(Guides { targets: seen.guides.clone(), albedo_srgb: seen.albedo_srgb })
 }
 
-/// Ray Reconstruction's step at a dispatch, said (and latched) once: its library and capability first, then the
-/// guides, then what is not ported. `(latch, why)`: a latch ends the asking for this run; a missing guide does not.
-fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs, route: RrRawRoute) -> Option<(bool, String)> {
+/// Ray Reconstruction's readiness at a dispatch, said once (and latched
+/// where permanent): its library and capability first, then the guides,
+/// the camera and the decode pass. Resolution of the guides and the camera
+/// happened in hooks ([`super::hooks::dlss_evaluate`]); here they are only
+/// judged, so a dispatch Ray Reconstruction cannot take falls back to
+/// Super Resolution for that dispatch and asks again at the next.
+enum RrAttempt {
+    /// Everything Ray Reconstruction is handed is there.
+    Ready,
+    /// Not this dispatch: `(latch, why)`. A latch (no library, a pass that
+    /// failed to compile) ends the asking for this run; a missing guide or
+    /// camera does not.
+    Not(bool, String),
+}
+
+fn rr_attempt(ngx: &ngx::Ngx, input: &Inputs) -> RrAttempt {
     if !ngx.rr_available() {
         let cap = &ngx.capability;
-        return Some((
+        return RrAttempt::Not(
             true,
             format!(
                 "DLSS Ray Reconstruction unavailable (SuperSamplingDenoising.Available {:?}, NeedsUpdatedDriver {:?}, \
@@ -433,48 +484,50 @@ fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs, route: RrRawRoute) -> Option<(bool
                 ngx::init_result_text(cap.rr_init_result),
                 ngx::rr_dll_present(),
             ),
-        ));
+        );
     }
-    match guides_for(input.render, input.vectors_object, input.depth_object) {
-        Err(why) => Some((false, why.to_owned())),
-        Ok(guides) => Some((
-            true,
+    if input.guides.is_none() {
+        // (The reason guides_for gave in hooks is not kept with the dispatch;
+        // the common ones are told apart by whether any pass was noted.)
+        let noted = !SEEN.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        return RrAttempt::Not(
+            false,
+            if noted {
+                "no fresh G-buffer pass wrote this dispatch's motion vectors and depth at a size covering the scene".into()
+            } else {
+                "no G-buffer bound yet".into()
+            },
+        );
+    }
+    if input.camera.is_none() {
+        return RrAttempt::Not(
+            false,
             format!(
-                "the title's G-buffer guides were identified ({}x{} at render {}x{}, albedo sRGB {}, guide textures {:?}) \
-                 but the guide decode pass and the camera matrices (WorldToViewMatrix, ViewToClipMatrix) are not ported to \
-                 Hustler yet; the dispatch's planes {:?} and fov {} give the projection only; the Beer RR route (beer_rr {}, \
-                 raw reflections {}, RR/RT blend {}, RT ultra {}) is guide-decode/shader-level in the old renderer and stays \
-                 pending that decode here",
-                guides.size[0],
-                guides.size[1],
-                input.render[0],
-                input.render[1],
-                guides.albedo_srgb,
-                guides.targets.iter().map(|t| t.id).collect::<Vec<_>>(),
-                input.planes,
-                input.fov,
-                route.beer_rr,
-                route.raw_reflections,
-                route.rt_blend,
-                route.rt_ultra,
+                "no validated title camera for this dispatch (its viewport record, or the planes {:?} and fov {} it \
+                 states, do not agree): WorldToViewMatrix cannot be given, a projection alone is not enough",
+                input.planes, input.fov
             ),
-        )),
+        );
     }
+    if super::rrdecode::failed() {
+        return RrAttempt::Not(true, "the guide decode pass failed to compile".into());
+    }
+    if !super::rrdecode::ready() {
+        return RrAttempt::Not(false, "the guide decode pass is not made (yet)".into());
+    }
+    RrAttempt::Ready
 }
 
 /// The last Ray Reconstruction fallback reason said.
 static RR_FELL_BACK: Mutex<Option<String>> = Mutex::new(None);
 
-/// Notes (once per reason) and, where permanent, latches Ray Reconstruction off. Super Resolution is untouched.
-fn note_rr_blocker(ngx: &ngx::Ngx, input: &Inputs, route: RrRawRoute) {
-    if !rr_wanted() || RR_BROKEN.load(Relaxed) {
-        return;
-    }
-    let Some((latch, why)) = rr_blocker(ngx, input, route) else { return };
+/// Says a fallback reason once and, where permanent, latches Ray
+/// Reconstruction off. Super Resolution is untouched.
+fn note_rr_fallback(latch: bool, why: &str) {
     {
         let mut said = RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner());
-        if said.as_deref() != Some(why.as_str()) {
-            *said = Some(why.clone());
+        if said.as_deref() != Some(why) {
+            *said = Some(why.to_owned());
             tracing::info!(why, "DLSS Ray Reconstruction: Super Resolution fallback");
         }
     }
@@ -482,6 +535,132 @@ fn note_rr_blocker(ngx: &ngx::Ngx, input: &Inputs, route: RrRawRoute) {
         RR_WATCHING.store(false, Relaxed);
         tracing::warn!(why, "DLSS Ray Reconstruction: latched off for this run; Super Resolution is unchanged");
     }
+}
+
+/// Whether Ray Reconstruction evaluates at this dispatch, and if not, why
+/// ([`note_rr_fallback`]).
+fn rr_ready(ngx: &ngx::Ngx, input: &Inputs) -> bool {
+    if !rr_wanted() || RR_BROKEN.load(Relaxed) {
+        return false;
+    }
+    match rr_attempt(ngx, input) {
+        RrAttempt::Ready => true,
+        RrAttempt::Not(latch, why) => {
+            note_rr_fallback(latch, &why);
+            false
+        }
+    }
+}
+
+// ---- The title's camera, from its viewport record ------------------------------------------------------------------------------
+//
+// The old renderer takes Ray Reconstruction's matrices from the constant
+// buffer its TemporalResolve passes bind (`CBV(1,152)`, by program hash on
+// its own D3D12 layer), validated against the dispatch. Hustler records no
+// upscale dispatch — the title's FidelityFX shaders never run here — and
+// the `aside` list puts the last recorded dispatch's bindings away before
+// anything of Ray Reconstruction's could read them, so that buffer is not
+// reachable at a dispatch. Its source is: the title's viewport record for
+// the frame being drawn, which `pass_postfx_chain_q` itself takes the
+// dispatch's planes and field of view from, and which the old renderer's
+// frame generation reads through `larp_game::hooks::Viewports` (the same
+// table Hustler's one build names). Hooks reads the record
+// ([`super::hooks`]); the conversion and its checks are here, ported from
+// the old renderer's `dlssfg::View::of_parts`, which Ray Reconstruction's
+// `camera_matrices` also uses.
+
+/// At and past this far plane a projection is the infinite-far one (the old
+/// renderer's `FAR_LIMIT`).
+const FAR_LIMIT: f64 = 1e30;
+
+/// A left-handed perspective projection (row vectors): depth 0 at `near`
+/// and 1 at `far`, or reversed where depth is inverted; an endless far
+/// plane gives the infinite form. `None` where the numbers are no
+/// projection. (The old renderer's `dlssfg::perspective_lh`, its
+/// `from_clip` half not needed here.)
+fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
+    if !(near.is_finite()
+        && !far.is_nan()
+        && near > 0.0
+        && near < far.min(FAR_LIMIT)
+        && fov.is_finite()
+        && fov > 0.01
+        && fov < 3.1
+        && aspect.is_finite()
+        && aspect > 0.1
+        && aspect < 10.0)
+    {
+        return None;
+    }
+    let sy = 1.0 / (fov * 0.5).tan();
+    let sx = sy / aspect;
+    let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+        (false, false) => (far / (far - near), -near * far / (far - near)),
+        (false, true) => (-near / (far - near), near * far / (far - near)),
+        (true, false) => (1.0, -near),
+        (true, true) => (0.0, near),
+    };
+    let to_clip = [
+        [sx, 0.0, 0.0, 0.0],
+        [0.0, sy, 0.0, 0.0],
+        [0.0, 0.0, a, 1.0],
+        [0.0, 0.0, b, 0.0],
+    ];
+    to_clip
+        .iter()
+        .flatten()
+        .all(|v| v.is_finite())
+        .then(|| to_clip.map(|row| row.map(|v| v as f32)))
+}
+
+/// `[WorldToView, ViewToClip]` (row-major, row vectors, left-handed: `+X`
+/// right, `+Y` up, `+Z` forward) from a viewport record's camera matrix
+/// (rows right, up, back and position in the world) and perspective (near,
+/// far, vertical field of view in degrees, aspect), where the record is a
+/// camera at all — finite, its axes of length one and at right angles —
+/// and its projection is the one the dispatch names (`planes`, `fov` in
+/// radians). The title's basis is right-handed (`-Z` forward); it is
+/// converted here, as the old renderer's `View::of_parts` converts it.
+pub(crate) fn camera_matrices(
+    matrix: [[f32; 4]; 4],
+    perspective: [f32; 4],
+    planes: [f32; 2],
+    dispatch_fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    let axis = |i: usize| [f64::from(matrix[i][0]), f64::from(matrix[i][1]), f64::from(matrix[i][2])];
+    let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let all = [right, up, back, at];
+    if !all.iter().flatten().all(|v| v.is_finite()) {
+        return None;
+    }
+    let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+    let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+    if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)) {
+        return None;
+    }
+    let (rec_near, rec_far, fov_degrees, aspect) = (perspective[0], perspective[1], perspective[2], perspective[3]);
+    if rec_near.is_nan() || rec_far.is_nan() || planes.iter().any(|p| p.is_nan()) {
+        return None;
+    }
+    let (near, far) = (f64::from(rec_near.min(rec_far)), f64::from(rec_near.max(rec_far)));
+    let fov = f64::from(fov_degrees).to_radians();
+    let aspect = f64::from(aspect);
+    let (least, most) = (f64::from(planes[0].min(planes[1])), f64::from(planes[0].max(planes[1])));
+    let close = |a: f64, b: f64| (a >= FAR_LIMIT && b >= FAR_LIMIT) || (a - b).abs() <= 1e-3 * a.abs().max(b.abs());
+    if !(close(near, least) && close(far, most) && close(fov, f64::from(dispatch_fov))) {
+        return None;
+    }
+    let to_clip = perspective_lh(near, far, fov, aspect, depth_inverted)?;
+    let forward = [-back[0], -back[1], -back[2]];
+    let from_world = [
+        [right[0], up[0], forward[0], 0.0],
+        [right[1], up[1], forward[1], 0.0],
+        [right[2], up[2], forward[2], 0.0],
+        [-dot(at, right), -dot(at, up), -dot(at, forward), 1.0],
+    ];
+    Some([from_world.map(|row| row.map(|v| v as f32)), to_clip])
 }
 
 /// The title's FidelityFX context, as [`create_context`] made it.
@@ -836,9 +1015,20 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         auto_exposure: ctx.flags & FFX_AUTO_EXPOSURE != 0 || !exposure_given || by_itself,
         planes: [read(desc, 0x19C), read(desc, 0x1A0)],
         fov: read(desc, 0x1A4),
+        // The mask resources of the dispatch description (the old renderer's
+        // `REACTIVE_MASK_OFFSET` / `TRANSPARENCY_AND_COMPOSITION_OFFSET`).
+        reactive: resource(0xD8),
+        transparency: resource(0x108),
     };
     let was_active = active();
     RR_WATCHING.store(rr_wanted() && was_active && !RR_BROKEN.load(Relaxed), Relaxed);
+    if RR_WATCHING.load(Relaxed) {
+        // Start the guide decode and mask passes compiling now: until they
+        // are made a dispatch falls back to Super Resolution (the old
+        // renderer's `prepare`).
+        super::rrdecode::prepare();
+        super::rrmask::prepare();
+    }
     match super::hooks::dlss_evaluate(ask) {
         Ok(()) => {
             let n = ctx.dispatches.fetch_add(1, Relaxed) + 1;
@@ -876,9 +1066,16 @@ struct Feature {
     upscale: [u32; 2],
     flags: i32,
     quality: i32,
+    /// Ray Reconstruction's, not Super Resolution's: the two are kept apart
+    /// by this and by their create flags.
+    rr: bool,
     handle: usize,
     params: usize,
     evaluated: bool,
+    /// A Ray Reconstruction feature's camera matrices, kept at a stable
+    /// address (boxed, updated in place): the evaluation hands NGX their
+    /// pointers ([`evaluate_rr`]). Unused by Super Resolution.
+    camera: Box<[[[f32; 4]; 4]; 2]>,
 }
 
 static FEATURES: Mutex<Vec<Feature>> = Mutex::new(Vec::new());
@@ -996,49 +1193,314 @@ fn uav_turn(resource: *mut c_void, to_uav: bool) -> Turn {
     }
 }
 
+/// Why a Ray Reconstruction attempt of this dispatch could not evaluate:
+/// permanent failures (a pass that failed to compile, NGX refusing the
+/// evaluation) latch Ray Reconstruction off; transient ones fall back to
+/// Super Resolution for this dispatch only.
+enum RrFail {
+    Transient(String),
+    Permanent(String),
+}
+
+impl RrFail {
+    fn permanent(&self) -> bool {
+        matches!(self, RrFail::Permanent(_))
+    }
+    fn why(&self) -> &str {
+        match self {
+            RrFail::Transient(w) | RrFail::Permanent(w) => w,
+        }
+    }
+}
+
+/// What a Ray Reconstruction dispatch needs beyond the common pictures:
+/// the decoded guides' textures and, where the combiner is made and a mask
+/// input is there, its output.
+struct RrStuff {
+    decoded: Arc<super::rrdecode::Outputs>,
+    mask: Option<Arc<super::rrmask::MaskOut>>,
+}
+
 /// Evaluates DLSS on `list`, which is open and ours: the feature for these sizes made if it is not there yet, the pictures put in
-/// the layouts DLSS wants and back to `COMMON` after, whatever came of it. NGX's calls are not thread-safe and go under its lock.
+/// the layouts DLSS wants and back to `COMMON` after, whatever came of it. Where Ray Reconstruction is wanted and
+/// everything it is handed is there ([`rr_ready`]), its guide decode and mask combine are dispatched first and it
+/// evaluates in place of Super Resolution; any failure of that attempt (said once, latched where permanent) leaves
+/// Super Resolution to evaluate this dispatch exactly as it would have. NGX's calls are not thread-safe and go
+/// under its lock.
 pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(), String> {
     let ngx = ngx::loaded().ok_or("DLSS: NGX is not loaded")?;
     let _held = ngx::lock();
+    let route = rr_raw_route();
+    // The decoded textures, allocated before any turn of this dispatch, so
+    // a failure here leaves the Super Resolution path exactly as it was.
+    let mut stuff: Option<RrStuff> = None;
+    if rr_ready(ngx, input) {
+        let device = super::card::get().map(|c| c.device.clone());
+        let made = device
+            .ok_or_else(|| RrFail::Transient("DLSS: there is no device yet".into()))
+            .and_then(|device| {
+                let decoded = super::rrdecode::outputs_for(&device, input.render).map_err(|e| {
+                    if e.permanent() {
+                        RrFail::Permanent(e.why().into())
+                    } else {
+                        RrFail::Transient(e.why().into())
+                    }
+                })?;
+                // (The mask is optional: a combiner that is not made, or an
+                // output that cannot be made, leaves the bias parameter
+                // null rather than Ray Reconstruction itself.)
+                let mask = if (input.reactive.is_some() || input.transparency.is_some()) && super::rrmask::ready() {
+                    super::rrmask::output_for(&device, input.render).ok()
+                } else {
+                    None
+                };
+                Ok(RrStuff { decoded, mask })
+            });
+        match made {
+            Ok(got) => stuff = Some(got),
+            Err(fail) => note_rr_fallback(fail.permanent(), fail.why()),
+        }
+    }
+    let guides = input.guides.as_ref().filter(|_| stuff.is_some());
     let mut changes = vec![srv_turn(input.color, true), srv_turn(input.depth, true), srv_turn(input.vectors, true)];
-    if input.bind_exposure && !input.exposure.is_null() {
+    // (Exposure is read by Super Resolution where its contract binds it and
+    // by Ray Reconstruction where the title gave one; turned once if either.)
+    if !input.exposure.is_null() && (input.bind_exposure || stuff.is_some()) {
         changes.push(srv_turn(input.exposure, true));
     }
     changes.push(uav_turn(input.output, true));
+    // (A picture already turned, or turned twice here, takes one barrier:
+    // two barriers for one resource in a group are not a turn the card takes.)
+    let mut turned: Vec<usize> = changes.iter().map(|c| c.resource as usize).collect();
+    let mut rr_turns: Vec<Turn> = Vec::new();
+    if let (Some(stuff), Some(guides)) = (&stuff, guides) {
+        let mut srv_turn_once = |resource: *mut c_void, rr_turns: &mut Vec<Turn>| {
+            if !turned.contains(&(resource as usize)) {
+                turned.push(resource as usize);
+                rr_turns.push(srv_turn(resource, true));
+            }
+        };
+        for tex in &guides.targets {
+            srv_turn_once(tex.viewed(false, 0).as_raw(), &mut rr_turns);
+        }
+        if let Some(reactive) = &input.reactive {
+            srv_turn_once(reactive.viewed(false, 0).as_raw(), &mut rr_turns);
+        }
+        if let Some(transparency) = &input.transparency {
+            srv_turn_once(transparency.viewed(false, 0).as_raw(), &mut rr_turns);
+        }
+        for resource in [
+            stuff.decoded.albedo.as_raw(),
+            stuff.decoded.normal_roughness.as_raw(),
+            stuff.decoded.specular.as_raw(),
+            stuff.decoded.hit_distance.as_raw(),
+        ] {
+            rr_turns.push(uav_turn(resource, true));
+        }
+        if let Some(mask) = &stuff.mask {
+            rr_turns.push(uav_turn(mask.resource.as_raw(), true));
+        }
+    }
     turn(list, &changes);
-    let done = evaluate(list, ngx, input);
-    let back: Vec<Turn> = changes.iter().map(|c| Turn { resource: c.resource, from: c.to, to: c.from, before: c.after, after: c.before, sync_before: c.sync_after, sync_after: c.sync_before }).collect();
+    turn(list, &rr_turns);
+    let mut second: Vec<Turn> = Vec::new();
+    let mut evaluated_rr = false;
+    let done = match (&stuff, guides) {
+        (Some(stuff), Some(guides)) => match rr_dispatches(list, input, guides, stuff) {
+            Ok(mask_bound) => {
+                // The decoded guides (and the mask) go from unordered access
+                // to shader resource for the evaluation.
+                for resource in [
+                    stuff.decoded.albedo.as_raw(),
+                    stuff.decoded.normal_roughness.as_raw(),
+                    stuff.decoded.specular.as_raw(),
+                ] {
+                    second.push(turn_uav_to_srv(resource));
+                }
+                if mask_bound && let Some(mask) = &stuff.mask {
+                    second.push(turn_uav_to_srv(mask.resource.as_raw()));
+                }
+                turn(list, &second);
+                match evaluate_rr(list, ngx, input, route, guides, stuff, mask_bound) {
+                    Ok(()) => {
+                        evaluated_rr = true;
+                        Ok(())
+                    }
+                    Err(fail) => {
+                        note_rr_fallback(fail.permanent(), fail.why());
+                        evaluate_sr(list, ngx, input, route)
+                    }
+                }
+            }
+            Err(fail) => {
+                note_rr_fallback(fail.permanent(), fail.why());
+                evaluate_sr(list, ngx, input, route)
+            }
+        },
+        _ => evaluate_sr(list, ngx, input, route),
+    };
+    let flip = |c: &Turn| Turn {
+        resource: c.resource,
+        from: c.to,
+        to: c.from,
+        before: c.after,
+        after: c.before,
+        sync_before: c.sync_after,
+        sync_after: c.sync_before,
+    };
+    // (Back in reverse order: a picture turned twice (common, unordered,
+    // shader resource) comes home the way it went out.)
+    let back: Vec<Turn> = second.iter().rev().chain(rr_turns.iter().rev()).chain(changes.iter().rev()).map(flip).collect();
     turn(list, &back);
+    if evaluated_rr {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("DLSS Ray Reconstruction: evaluated with decoded guides, camera and masks (said once)");
+        }
+    }
     done
 }
 
-/// Makes the feature for `input` on `list` if it is not there yet, sets every parameter of this dispatch, and evaluates it.
-fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -> Result<(), String> {
-    let route = rr_raw_route();
-    note_rr_blocker(ngx, input, route);
-    let quality = sr_quality(input.render, input.upscale);
-    let flags = create_flags(input);
-    let wanted_render = [input.max_render[0].max(input.render[0]), input.max_render[1].max(input.render[1])];
-    let raw = list.as_raw();
-    let mut made = features();
-    let at = match made.iter().position(|f| f.wanted_render == wanted_render && f.upscale == input.upscale && f.flags == flags && f.quality == quality) {
-        Some(at) => at,
-        None => {
-            let (handle, params) = create(list, ngx, wanted_render, input.upscale, flags, quality, ngx::FEATURE_SUPER_SAMPLING, false, route)?;
-            made.push(Feature { wanted_render, upscale: input.upscale, flags, quality, handle, params, evaluated: false });
-            made.len() - 1
+/// One picture's turn from unordered access to shader resource, for
+/// [`run`]'s second step.
+fn turn_uav_to_srv(resource: *mut c_void) -> Turn {
+    Turn {
+        resource,
+        from: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        to: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+        before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        sync_before: D3D12_BARRIER_SYNC_ALL_SHADING,
+        sync_after: D3D12_BARRIER_SYNC_ALL_SHADING,
+    }
+}
+
+/// Records the guide decode and, where bound, the mask combine on `list`
+/// (its inputs in shader resource and its outputs in unordered access by
+/// [`run`]'s first turns). `Ok(mask_bound)`: whether the mask output was
+/// written and is to be bound. A mask that cannot be recorded (said once)
+/// leaves the parameter null; a decode that cannot is an [`RrFail`].
+fn rr_dispatches(
+    list: &ID3D12GraphicsCommandList7,
+    input: &Inputs,
+    guides: &Guides,
+    stuff: &RrStuff,
+) -> Result<bool, RrFail> {
+    let Some(card) = super::card::get() else {
+        return Err(RrFail::Transient("DLSS Ray Reconstruction: there is no device yet".into()));
+    };
+    let device = &card.device;
+    let guide_input = |i: usize| {
+        let tex = &guides.targets[i];
+        super::rrdecode::Input {
+            resource: tex.viewed(false, 0),
+            format: super::rrdecode::view_format(tex.format, i == 0 && guides.albedo_srgb, &tex.casts),
         }
     };
-    let feature = &mut made[at];
-    let reset = input.reset || !feature.evaluated;
-    let map = Map { params: feature.params as *mut ngx::Params, layout: ngx.layout };
+    let depth = match (&input.depth_tex, input.depth_format) {
+        (Some(tex), format) if format != 0 => Some((tex.viewed(false, 0), format)),
+        _ => None,
+    };
+    let camera = input.camera.as_ref().expect("checked by rr_ready");
+    super::rrdecode::record(
+        list,
+        device,
+        [guide_input(0), guide_input(1), guide_input(2)],
+        &stuff.decoded,
+        depth,
+        input.planes,
+        input.flags & FFX_DEPTH_INVERTED != 0,
+        camera,
+    )
+    .map_err(|e| {
+        if e.permanent() {
+            RrFail::Permanent(e.why().into())
+        } else {
+            RrFail::Transient(e.why().into())
+        }
+    })?;
+    let mask_bound = match &stuff.mask {
+        Some(mask) => {
+            let reactive = input.reactive.as_ref().map(|t| super::rrmask::Input { resource: t.viewed(false, 0), format: t.format });
+            let transparency =
+                input.transparency.as_ref().map(|t| super::rrmask::Input { resource: t.viewed(false, 0), format: t.format });
+            match super::rrmask::record(
+                list,
+                device,
+                reactive,
+                transparency,
+                input.color_tex.as_ref().map(|t| super::rrmask::Input { resource: t.viewed(false, 0), format: t.format }),
+                &mask.resource,
+                input.render,
+            ) {
+                Ok(()) => true,
+                Err(fail) => {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::info!(why = fail.why(), "DLSS Ray Reconstruction: the mask combiner could not be recorded; the bias mask is left unbound for this run");
+                    }
+                    false
+                }
+            }
+        }
+        None => false,
+    };
+    Ok(mask_bound)
+}
+
+/// The index in `made` of the feature for these sizes and kind, made on
+/// `list` if it is not there yet. A Ray Reconstruction feature must match
+/// the wanted render size exactly, as the old renderer holds it; both
+/// kinds are keyed by that size here, the match being equality.
+fn feature_at(
+    made: &mut Vec<Feature>,
+    list: &ID3D12GraphicsCommandList7,
+    ngx: &ngx::Ngx,
+    wanted_render: [u32; 2],
+    upscale: [u32; 2],
+    flags: i32,
+    quality: i32,
+    rr: bool,
+    route: RrRawRoute,
+) -> Result<usize, String> {
+    if let Some(at) = made
+        .iter()
+        .position(|f| f.rr == rr && f.wanted_render == wanted_render && f.upscale == upscale && f.flags == flags && f.quality == quality)
+    {
+        return Ok(at);
+    }
+    let (handle, params) = create(
+        list,
+        ngx,
+        wanted_render,
+        upscale,
+        flags,
+        quality,
+        if rr { ngx::FEATURE_RAY_RECONSTRUCTION } else { ngx::FEATURE_SUPER_SAMPLING },
+        rr,
+        route,
+    )?;
+    made.push(Feature {
+        wanted_render,
+        upscale,
+        flags,
+        quality,
+        rr,
+        handle,
+        params,
+        evaluated: false,
+        camera: Box::new([[[0.0; 4]; 4]; 2]),
+    });
+    Ok(made.len() - 1)
+}
+
+/// The parameters every evaluation of either feature takes of this dispatch.
+fn bind_common(map: &Map, input: &Inputs, exposure: *mut c_void, reset: bool) {
     map.set_resource(c"Color", input.color);
     map.set_resource(c"Output", input.output);
     map.set_resource(c"Depth", input.depth);
     map.set_resource(c"MotionVectors", input.vectors);
-    map.set_resource(c"ExposureTexture", if input.bind_exposure { input.exposure } else { std::ptr::null_mut() });
-    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
+    map.set_resource(c"ExposureTexture", exposure);
     map.set_f32(c"Jitter.Offset.X", input.jitter[0]);
     map.set_f32(c"Jitter.Offset.Y", input.jitter[1]);
     map.set_f32(c"MV.Scale.X", input.mv_scale[0]);
@@ -1050,10 +1512,97 @@ fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -
     map.set_f32(c"DLSS.Pre.Exposure", input.pre_exposure);
     map.set_f32(c"DLSS.Exposure.Scale", 1.0);
     map.set_f32(c"FrameTimeDeltaInMsec", input.frame_ms);
+}
+
+/// Makes the Super Resolution feature for `input` on `list` if it is not
+/// there yet, sets every parameter of this dispatch, and evaluates it.
+fn evaluate_sr(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs, route: RrRawRoute) -> Result<(), String> {
+    let quality = sr_quality(input.render, input.upscale);
+    let flags = create_flags(input);
+    let wanted_render = [input.max_render[0].max(input.render[0]), input.max_render[1].max(input.render[1])];
+    let raw = list.as_raw();
+    let mut made = features();
+    let at = feature_at(&mut made, list, ngx, wanted_render, input.upscale, flags, quality, false, route)?;
+    let feature = &mut made[at];
+    let reset = input.reset || !feature.evaluated;
+    let map = Map { params: feature.params as *mut ngx::Params, layout: ngx.layout };
+    bind_common(&map, input, if input.bind_exposure { input.exposure } else { std::ptr::null_mut() }, reset);
+    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
     // SAFETY: an open list of ours, a live feature and its map, under NGX's lock.
     let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
     if !ngx::succeeded(result) {
         return Err(format!("DLSS: evaluating failed ({})", ngx::result_text(result)));
+    }
+    feature.evaluated = true;
+    Ok(())
+}
+
+/// Evaluates Ray Reconstruction on `list` (its decode and mask already
+/// dispatched by [`rr_dispatches`], its pictures in shader resource by
+/// [`run`]'s turns): the feature for these sizes made if it is not there
+/// yet, every parameter of this dispatch set — the decoded guides, the
+/// camera, the mask where one was combined — and evaluated. The exposure
+/// contract is the old renderer's for Ray Reconstruction: bound where the
+/// title gave one, never auto-exposure by itself ([`resolve_exposure`]'s
+/// `rr` arm, here inline: the feature's flags carry no auto-exposure).
+/// `DLSSD.SpecularHitDistance` is null: no hit snapshot is bound (see the
+/// module's), so Beer RR's raw replacement of the guides likewise does not
+/// happen here; its route is said once and evaluation proceeds on the
+/// decoded guides.
+fn evaluate_rr(
+    list: &ID3D12GraphicsCommandList7,
+    ngx: &ngx::Ngx,
+    input: &Inputs,
+    route: RrRawRoute,
+    _guides: &Guides,
+    stuff: &RrStuff,
+    mask_bound: bool,
+) -> Result<(), RrFail> {
+    if route.raw_reflections {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                beer_rr = route.beer_rr,
+                "DLSS Ray Reconstruction: Beer RR raw reflections are not carried (their guide/hit trace chain is not ported); evaluating on the decoded guides, with no specular hit distance"
+            );
+        }
+    }
+    let quality = sr_quality(input.render, input.upscale);
+    // (Ray Reconstruction never exposes by itself: no auto-exposure flag.)
+    let flags = create_flags(input) & !DLSS_AUTO_EXPOSURE;
+    let wanted_render = [input.max_render[0].max(input.render[0]), input.max_render[1].max(input.render[1])];
+    let raw = list.as_raw();
+    let mut made = features();
+    let at = feature_at(&mut made, list, ngx, wanted_render, input.upscale, flags, quality, true, route)
+        .map_err(|why| RrFail::Permanent(why))?;
+    let feature = &mut made[at];
+    let camera = input.camera.as_ref().expect("checked by rr_ready");
+    *feature.camera = *camera;
+    let reset = input.reset || !feature.evaluated;
+    let map = Map { params: feature.params as *mut ngx::Params, layout: ngx.layout };
+    bind_common(&map, input, input.exposure, reset);
+    let mask_ptr = if mask_bound {
+        stuff.mask.as_ref().map_or(std::ptr::null_mut(), |m| m.resource.as_raw())
+    } else {
+        std::ptr::null_mut()
+    };
+    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_ptr);
+    map.set_resource(c"DLSSD.ResponsivityMask", std::ptr::null_mut());
+    map.set_resource(c"DLSS.Input.DiffuseAlbedo", stuff.decoded.albedo.as_raw());
+    map.set_resource(c"DLSS.Input.SpecularAlbedo", stuff.decoded.specular.as_raw());
+    map.set_resource(c"GBuffer.Normals", stuff.decoded.normal_roughness.as_raw());
+    map.set_resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+    // SAFETY: the feature's camera box lives in `made`, held for this call;
+    // NGX reads the matrices at the evaluation under its lock.
+    map.set_pointer(c"WorldToViewMatrix", feature.camera[0].as_ptr().cast());
+    map.set_pointer(c"ViewToClipMatrix", feature.camera[1].as_ptr().cast());
+    // SAFETY: an open list of ours, a live feature and its map, under NGX's lock.
+    let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+    if !ngx::succeeded(result) {
+        return Err(RrFail::Permanent(format!(
+            "DLSS Ray Reconstruction: evaluating failed ({})",
+            ngx::result_text(result)
+        )));
     }
     feature.evaluated = true;
     Ok(())
@@ -1066,8 +1615,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -
 /// Ray Reconstruction's creation parameters are exactly the old renderer's (`DLSS.Denoise.Mode`,
 /// `DLSS.Roughness.Mode`, `DLSS.Use.HW.Depth` and the preset hints — `larp-gpu` `dlss.rs` at its Ray Reconstruction
 /// branch): it sets no further NGX parameter for raw reflections, the RR/RT blend or RT ultra, which there are
-/// guide-decode/shader-level (the blend is only logged at creation). So `route` adds no parameter here; it is logged
-/// with the feature and stays pending the guide decode slice, exactly as [`rr_blocker`] says at a dispatch.
+/// guide-decode/shader-level (the blend is only logged at creation). So `route` adds no parameter here either; it
+/// is logged with the feature, and the raw chain it names is the remainder the module's doc states.
 fn create(
     list: &ID3D12GraphicsCommandList7,
     ngx: &ngx::Ngx,
@@ -1131,7 +1680,7 @@ fn create(
             rr_rt_blend = route.rt_blend,
             rt_ultra = route.rt_ultra,
             "DLSS Ray Reconstruction: Beer RR route carried at creation; raw reflections, the blend and RT ultra are \
-             guide-decode/shader-level in the old renderer and pending the guide decode here"
+             guide-decode/shader-level in the old renderer (the raw trace chain is not ported; see this module's doc)"
         );
     }
     tracing::info!(
@@ -1269,5 +1818,40 @@ mod tests {
         assert!(hints.iter().all(|&(_, preset)| preset == RR_PRESET_DEFAULT));
         assert_eq!(hints[0].0.to_str().unwrap(), "RayReconstruction.Hint.Render.Preset.DLAA");
         assert_eq!(hints[5].0.to_str().unwrap(), "RayReconstruction.Hint.Render.Preset.UltraPerformance");
+    }
+
+    #[test]
+    fn a_viewport_camera_becomes_lh_world_to_view_and_projection() {
+        // Right-handed camera at (1, 2, 3): right +X, up +Y, back +Z (forward -Z).
+        let matrix = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        let fov_deg = 60.0f32;
+        let perspective = [0.15, 5000.0, fov_deg, 16.0 / 9.0];
+        let fov = fov_deg.to_radians();
+        let [view, clip] = camera_matrices(matrix, perspective, [0.15, 5000.0], fov, true).expect("this dispatch's camera");
+        // Left-handed forward is -back: the third column negated, translation -at·axes.
+        assert_eq!(view[2], [0.0, 0.0, -1.0, 0.0]);
+        assert_eq!(view[3], [-1.0, -2.0, 3.0, 1.0]);
+        // Inverted depth: near maps to 1, far to 0 (row vectors, w = +z forward).
+        let depth = |z: f32| clip[2][2] + clip[3][2] / z;
+        assert!((depth(0.15) - 1.0).abs() < 1e-5, "near: {}", depth(0.15));
+        assert!(depth(5000.0).abs() < 1e-5, "far: {}", depth(5000.0));
+        assert!((clip[0][0] - 1.0 / (fov * 0.5).tan() / (16.0 / 9.0)).abs() < 1e-6, "sx: {}", clip[0][0]);
+        // Swapped planes (the title swaps them where depth is inverted) agree too.
+        assert!(camera_matrices(matrix, [5000.0, 0.15, fov_deg, 16.0 / 9.0], [5000.0, 0.15], fov, true).is_some());
+        // A record the dispatch does not name is not its camera.
+        assert!(camera_matrices(matrix, perspective, [0.3, 5000.0], fov, true).is_none());
+        assert!(camera_matrices(matrix, perspective, [0.15, 5000.0], fov.to_degrees().to_radians() * 1.1, true).is_none());
+        // A scaled axis is no camera.
+        let mut bent = matrix;
+        bent[0][0] = 2.0;
+        assert!(camera_matrices(bent, perspective, [0.15, 5000.0], fov, true).is_none());
+        // And no projection where the numbers are none.
+        assert!(perspective_lh(0.0, 5000.0, fov as f64, 16.0 / 9.0, false).is_none());
+        assert!(perspective_lh(0.15, 0.1, fov as f64, 16.0 / 9.0, false).is_none());
     }
 }
