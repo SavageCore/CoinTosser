@@ -406,11 +406,17 @@ impl Speed {
 
 // ---- The other process -------------------------------------------------------------------------------------------------------------------
 
-/// Whether this process only compiles, and on how many threads.
+/// Whether this process only compiles, and on how many threads. The
+/// environment variable asks for it, and so does a `--compile-all` word on
+/// the command line (how launchers run warming), on every core but two.
 pub fn only_compiles() -> Option<usize> {
+    let every_core = || std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).max(1);
+    if std::env::args().any(|arg| arg == "--compile-all" || arg == "compile-all") {
+        return Some(every_core());
+    }
     match std::env::var(COMPILES).ok()?.trim().parse().ok()? {
         0 => None,
-        1 => Some(std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).max(1)),
+        1 => Some(every_core()),
         n => Some(n),
     }
 }
