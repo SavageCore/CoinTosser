@@ -137,6 +137,18 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
+    // Mods that hook SDL gamepad rumble (ImpulseTriggersVI) wait for
+    // SDL3.dll to be loaded, and nothing else here loads it: load the copy
+    // beside the executable first when there is one. Absent: skipped.
+    #[cfg(windows)]
+    if let Some(sdl) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("SDL3.dll"))) {
+        if sdl.is_file() {
+            match load_library(&sdl) {
+                Ok(()) => tracing::info!(path = %sdl.display(), "SDL3 loaded for mods"),
+                Err(code) => tracing::warn!(path = %sdl.display(), error = code, "SDL3 failed to load"),
+            }
+        }
+    }
     let folders: Vec<Vec<PathBuf>> = mod_dirs()
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
