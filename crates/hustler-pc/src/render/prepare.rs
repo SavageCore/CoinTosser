@@ -29,7 +29,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-use super::ahead::{Wanted, in_order};
+use super::ahead::{OFTEN, Wanted, in_order, often};
 use super::compiled::{self, NAMELESS, Name};
 use super::desc::Pipeline;
 use super::driver::Place;
@@ -260,7 +260,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     let Ok(program) = std::env::current_exe() else { return };
-    let ready = Ready::new(&folder, &program, &head, &depends(places));
+    let ready = Ready::new(&folder, &program, &[&head[..], OFTEN].concat(), &depends(places));
     if ready.is() {
         return;
     }
@@ -506,7 +506,9 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
     if listed.is_empty() {
         return Err(format!("no list of the engine's pipelines is there: {lists:?}"));
     }
-    let wanted = in_order(listed, drawn);
+    // (Behind this PC's own. What fades elsewhere has its form for that compiled here, too.)
+    let others = often(OFTEN, &listed, &drawn);
+    let wanted = in_order(listed, [drawn, others].concat());
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
     let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
     let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {

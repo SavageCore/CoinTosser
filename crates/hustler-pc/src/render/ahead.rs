@@ -31,6 +31,31 @@ const NAMES: [u8; 16] = [0xff; 16];
 /// With more than this of lists in it the file is written anew at a start: in the order they say, without them.
 const LISTS: usize = 256 << 10;
 
+/// What was drawn with on other PCs, on long ways through the map: names ([`name_of`]) and nothing else, 16 bytes each, what is wanted first in front.
+/// Without it a player who goes somewhere new, and fast, waits for the disk at every other street, and for the compiler where something fades that
+/// never did before. (Written by `what_was_drawn_with_here_is_written_down_for_others`; the 4,264 names other PCs drew with, LarpSandwich Native
+/// v0.1.7-beta 8f9599c — fingerprints only.)
+pub(super) const OFTEN: &[u8] = include_bytes!("../often.bin");
+
+/// The pipelines of `all` that `names` has, in its order, without those in `drawn`.
+pub(super) fn often(names: &[u8], all: &[Pipeline], drawn: &[Wanted]) -> Vec<Wanted> {
+    let mut place: HashMap<Name, usize> = names.as_chunks::<16>().0.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)).collect();
+    drawn.iter().for_each(|(of, quad)| _ = place.remove(&name_of(of, *quad)));
+    let mut found = Vec::with_capacity(place.len());
+    for of in all {
+        for quad in [false, true] {
+            // (A compute program has one form.)
+            if (!quad || of.compute.is_none())
+                && let Some(i) = place.remove(&name_of(of, quad))
+            {
+                found.push((i, (of.clone(), quad)));
+            }
+        }
+    }
+    found.sort_unstable_by_key(|(i, _)| *i);
+    found.into_iter().map(|(_, of)| of).collect()
+}
+
 /// A pipeline, and whether in the form that leaves out pixels of each four.
 pub(crate) type Wanted = (Pipeline, bool);
 
@@ -344,6 +369,32 @@ mod tests {
         for most in [8_000, 12_000, 16_000, 24_000, 32_000, 48_000, 64_000, 100_000] {
             println!("  among the first {most:6}: {}", found.partition_point(|&n| n < most));
         }
+    }
+
+    #[test]
+    fn what_others_drew_with_is_found_by_its_name() {
+        let all = [compute(7), pair(1, 2), pair(3, 4)].map(|w| of(&w));
+        let named = [(&all[2], true), (&all[0], false), (&all[1], false), (&of(&pair(8, 9)), false)];
+        let names: Vec<u8> = named.iter().flat_map(|(p, quad)| name_of(p, *quad).to_le_bytes()).collect();
+        assert_eq!(hashes(&often(&names, &all, &[])), [(3, 4, true), (7, 0, false), (1, 2, false)]);
+        // (What this PC has drawn with itself is known already, in that form.)
+        assert_eq!(hashes(&often(&names, &all, &[(all[0].clone(), false), (all[2].clone(), false)])), [(3, 4, true), (1, 2, false)]);
+        assert!(OFTEN.len().is_multiple_of(16) && OFTEN.len() / 16 > 4000);
+    }
+
+    /// `HUSTLER_TEST_KEPT`: the folder of a run. What it and the list so far have goes into the list.
+    #[test]
+    #[ignore = "writes a file of the source, from the list a run of the game kept"]
+    fn what_was_drawn_with_here_is_written_down_for_others() {
+        let folder = std::path::PathBuf::from(std::env::var("HUSTLER_TEST_KEPT").expect("the folder of a run"));
+        let have = std::fs::read(folder.join(FILE)).expect("the list of a run");
+        let said = Said::of(&have);
+        let mut names: Vec<Name> = said.by_use().into_iter().map(|i| name_of(&said.met[i].0.0, said.met[i].0.1)).collect();
+        let mut seen: HashSet<Name> = names.iter().copied().collect();
+        names.extend(OFTEN.as_chunks::<16>().0.iter().map(|n| Name::from_le_bytes(*n)).filter(|n| seen.insert(*n)));
+        let bytes: Vec<u8> = names.iter().flat_map(|n| n.to_le_bytes()).collect();
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/often.bin"), bytes).unwrap();
+        println!("{} names", names.len());
     }
 
     #[test]
