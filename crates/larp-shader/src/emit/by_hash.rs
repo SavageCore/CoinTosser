@@ -1009,6 +1009,15 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);
+    // Night windows (larp-more-better #437, tag 14): the programs
+    // `emit::lower::window_rooms` rewrites. There the scoped sources of the
+    // old renderer key only these; here `window_rooms.rs` is among
+    // [`crate::sources`], so every translation rekeys with it anyway, and
+    // this tag only keeps the affected set named in the digest.
+    if super::lower::window_rooms::affected(h) {
+        f.u64(14);
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     // (tag 12) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)

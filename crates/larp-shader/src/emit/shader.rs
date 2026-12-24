@@ -400,6 +400,12 @@ pub const USER_ZERO: u32 = 0x10a;
 /// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16
 /// promoted static table root SRVs (`t<PROMOTED_SRV_BASE + k>`).
 pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
+/// `RootType::Other` code of a user-data dword the host sets: the night-window
+/// word (larp-more-better #437). Bits 0..17 hold the evening-date index,
+/// 17..24 the fixed occupancy percentage, 24..32 the dusk blend. Read by the
+/// detailed-interior and distant-window programs (`emit::window_rooms`);
+/// 0x113 here, where 0x10c..0x112 are the native-form words (`emit::mod`).
+pub const USER_WINDOW_NIGHT: u32 = 0x113;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
