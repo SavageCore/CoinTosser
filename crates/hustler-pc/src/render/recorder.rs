@@ -57,6 +57,35 @@ const NONE: u32 = u32::MAX;
 const LOOKED: u64 = 4096;
 /// Entries of a table whose layout does not say how many it has.
 const UNSAID: u32 = 64;
+/// `CS_DistanceWindowEmissivesCulling` (larp-more-better #437): the distant
+/// windows' culling dispatch, whose first lane reserves slots in the draw
+/// arguments while the counter reset and depth pyramid are still in flight,
+/// and whose stores the indirect window draws then read. It takes the
+/// compute-to-draw ordering barriers of [`window_cull_barrier`] here, where
+/// the old renderer emits them at its dispatch.
+const WINDOW_CULL: u64 = 0xa1f6_cdf8_8749_60a9;
+
+/// The ordering barrier around a [`WINDOW_CULL`] dispatch: before it,
+/// everything (`SYNC_ALL`) is seen by compute shading; after it, compute's
+/// unordered-access stores are seen by everything. One global barrier, as
+/// layouts' own memory barrier in `super::layouts::put`, with the stages
+/// the culling chains through. `before` puts the one in front of the
+/// dispatch, `false` the one behind it.
+fn window_cull_barrier(list: &ID3D12GraphicsCommandList7, before: bool) {
+    let one = [D3D12_GLOBAL_BARRIER {
+        SyncBefore: if before { D3D12_BARRIER_SYNC_ALL } else { D3D12_BARRIER_SYNC_COMPUTE_SHADING },
+        SyncAfter: if before { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL },
+        AccessBefore: if before { D3D12_BARRIER_ACCESS_COMMON } else { D3D12_BARRIER_ACCESS_UNORDERED_ACCESS },
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    }];
+    let group = [D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: one.as_ptr() },
+    }];
+    // SAFETY: an open list of ours; the barrier lives for the call.
+    unsafe { list.Barrier(&group) };
+}
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
@@ -1120,14 +1149,26 @@ impl Recorder {
                 super::rrhit::noted(hash, &mut Look { recorder: self, roots }, super::frames::now());
             }
             self.tracker.emit(&list);
+            // (The window culling's ordering barriers, #437: behind the
+            // barriers above, in front of its dispatch, and behind it below.)
+            let window_cull = hash == WINDOW_CULL;
+            if window_cull {
+                window_cull_barrier(&list, true);
+            }
             let began = slow::begins();
             match indirect {
                 None => list.Dispatch(groups[0], groups[1], groups[2]),
                 Some(address) => {
                     if !self.indirect(&list, 2, address) {
+                        if window_cull {
+                            window_cull_barrier(&list, false);
+                        }
                         return;
                     }
                 }
+            }
+            if window_cull {
+                window_cull_barrier(&list, false);
             }
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
             if listing::on() {
@@ -2062,6 +2103,7 @@ impl Recorder {
                         if high { (at >> 32) as u32 } else { at as u32 }
                     }
                     Source::QuadMask => quad,
+                    Source::WindowNight => crate::engine::weather::window_night_word(),
                     Source::RawShifts => shifts,
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));

@@ -18,6 +18,25 @@ use super::slow::{self, On};
 /// After so many turns what was drawn with in them is written down ([`Drawn::lately`]).
 const LATELY: u32 = 120;
 
+/// Whether a compute/pixel pair is one of the night-window programs of
+/// larp-more-better #437: the distance culling
+/// (`CS_DistanceWindowEmissivesCulling`) or one of the five
+/// detailed/distant window draws, by exact hash (their names are shared
+/// with unrelated materials).
+fn window_protected(compute: Option<u64>, pixel: Option<u64>) -> bool {
+    compute == Some(0xa1f6_cdf8_8749_60a9)
+        || matches!(
+            pixel,
+            Some(
+                0x8174_9e9d_e9a4_8b7b
+                    | 0x5661_fc67_ffee_fd94
+                    | 0x2dee_c721_a63f_e8a5
+                    | 0x7bde_fdfd_e461_f6e3
+                    | 0xee41_ebc3_eb3f_bbdc
+            )
+        )
+}
+
 /// What the engine's object stands for.
 pub(crate) struct Program {
     of: Pipeline,
@@ -62,6 +81,12 @@ impl Program {
     /// Its compute program's hash, where it has one.
     pub(crate) fn compute(&self) -> Option<u64> {
         self.of.compute
+    }
+
+    /// Whether this is one of the night-window programs of larp-more-better
+    /// #437 (see [`window_protected`]).
+    fn window_protected(&self) -> bool {
+        window_protected(self.of.compute, self.of.pixel)
     }
 
     /// Its programs' hashes, for people.
@@ -143,6 +168,15 @@ impl Programs {
     }
 
     /// The pipeline to draw with now. `None`: not yet, or never (counted).
+    ///
+    /// The night-window programs (larp-more-better #437) are waited for
+    /// without the bound below: the culling dispatch writes the indirect
+    /// window draws' counts, and a skipped one leaves them another frame's,
+    /// so the distant windows flicker. Their pixel programs share names
+    /// with unrelated surface materials, so they are named by hash here
+    /// (the exact Series X programs of `emit::window_rooms` in
+    /// `larp-shader`, plus its culling compute program). A protected
+    /// pipeline that fails to make is still left out at once (above).
     pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
         let with_mask = || {
             self.note(&p.of, true, &p.words);
@@ -160,7 +194,20 @@ impl Programs {
         // (It may only have been asked for ahead of its time, or its state went because nobody wanted it for long: now it is wanted.)
         let _ = self.pipelines.get(&p.of, quad);
         let began = Instant::now();
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = if p.window_protected() {
+            // Waited for outright, in slices so a failed making still ends
+            // the wait (its maker always finishes, failed or not).
+            loop {
+                if made.wait(Duration::from_secs(60)).is_some() {
+                    break true;
+                }
+                if made.failed().is_some() {
+                    break false;
+                }
+            }
+        } else {
+            !self.wait.is_zero() && made.wait(self.wait).is_some()
+        };
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
         if !there {
@@ -206,5 +253,22 @@ impl Programs {
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_protected;
+
+    /// The night-window programs (larp-more-better #437) and no neighbours.
+    #[test]
+    fn the_window_programs_are_protected_by_hash() {
+        assert!(window_protected(Some(0xa1f6_cdf8_8749_60a9), None));
+        for hash in [0x8174_9e9d_e9a4_8b7b, 0x5661_fc67_ffee_fd94, 0x2dee_c721_a63f_e8a5, 0x7bde_fdfd_e461_f6e3, 0xee41_ebc3_eb3f_bbdc] {
+            assert!(window_protected(None, Some(hash)), "{hash:016x}");
+        }
+        assert!(!window_protected(None, Some(0xee41_ebc3_eb3f_bbdd)));
+        assert!(!window_protected(Some(0xa1f6_cdf8_8749_60a8), None));
+        assert!(!window_protected(None, None));
     }
 }

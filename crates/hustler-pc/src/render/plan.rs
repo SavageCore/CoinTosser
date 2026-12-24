@@ -25,6 +25,10 @@ pub enum Source {
     RawShifts,
     /// The first group in x of the dispatch.
     FirstGroupX,
+    /// The night-window word (larp-more-better #437): the evening date, the
+    /// fixed occupancy percentage and the dusk blend the weather hook
+    /// keeps (`crate::engine::weather`).
+    WindowNight,
     /// Half of the address of the structure for rays at entry `entry` of the table at the title's root parameter `slot`, bits 32 and up
     /// where `high`. The programs tell by it which structure a hit is in; they read nothing there.
     Address { slot: u8, entry: u32, high: bool },

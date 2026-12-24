@@ -34,6 +34,10 @@ mod halves;
 #[path = "meshcounts.rs"]
 mod meshcounts;
 use super::meshexact::MeshExact;
+/// Night window rooms (larp-more-better #437): the shared room lighting of
+/// the detailed-interior and distant-window programs, a child module likewise.
+#[path = "window_rooms.rs"]
+pub(super) mod window_rooms;
 
 type Why = &'static str;
 
@@ -1340,6 +1344,10 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
+    /// The night-window gains made for the current block, if any
+    /// (`window_rooms`, larp-more-better #437): SSA values live in their
+    /// defining block, so a block change remakes them.
+    window_gains: Option<(usize, [V; 3])>,
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
@@ -4352,6 +4360,7 @@ impl<'a> Lower<'a> {
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            window_gains: None,
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
@@ -8361,6 +8370,25 @@ impl<'a> Lower<'a> {
         }
         if v.clamp {
             f = self.unary(7, f);
+        }
+        // Night windows (larp-more-better #437, `window_rooms`): the distance
+        // culling's depth-pyramid test may drop a whole visible facade in the
+        // distance, so finite depths there take the far plane on both paths;
+        // and the window programs' emission products are scaled (near) or
+        // blended toward the shared room gains (far). Cheap offset filter
+        // first; the exact hash check is inside `window_emission`.
+        if matches!(inst.machine.offset, 0xd00 | 0xe74)
+            && super::by_hash::current_hash() == window_rooms::WINDOW_CULL
+        {
+            let zero = self.s.m.f32(0.0f32.to_bits());
+            f = self.s.m.bin(self.cur, Bin::Mul, f, zero);
+        }
+        if matches!(inst.machine.offset,
+            0x3b64 | 0x3b50 | 0x3b94 |
+            0x48bc | 0x486c | 0x48cc | 0x5874 | 0x5848 | 0x58ac |
+            0x6f0 | 0x6f4 | 0x6f8 | 0x718 | 0x71c | 0x720
+        ) {
+            f = self.window_emission(f, inst.machine.offset)?;
         }
         let Some(Operand::Vector { reg, .. }) = v.dst else {
             return Err("a float result outside a VGPR");

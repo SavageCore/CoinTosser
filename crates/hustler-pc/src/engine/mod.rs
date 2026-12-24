@@ -25,7 +25,7 @@ mod tables;
 mod textures;
 pub mod threads;
 pub mod view_angle;
-mod weather;
+pub(crate) mod weather;
 
 pub use small::leave_out_levels;
 
