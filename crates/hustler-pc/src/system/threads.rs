@@ -41,6 +41,14 @@ pub(super) fn process() {
         timeBeginPeriod(1);
         // The screen stays on. (Somebody with a gamepad touches neither keys nor mouse.)
         SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        // Raise process priority when requested (skip during offline shader precompile so the PC stays responsive).
+        // From LarpSandwich_Native b6d1064 (v0.1.5, Game Priority).
+        if std::env::var_os("LARP_PC_RENDER_COMPILE").is_none()
+            && std::env::var("LARP_GAME_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("high"))
+            && SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) != 0
+        {
+            tracing::info!("process: Windows priority set to High (LARP_GAME_PRIORITY=high)");
+        }
     }
     near_nothing_is_nothing();
 }
