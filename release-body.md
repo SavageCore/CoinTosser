@@ -2,12 +2,18 @@
 
 Native PC runner for your own Xbox Series copy of GTA VI (build 1.0.2.1). No game files included.
 
+## What's new in v0.1.3
+
+- Night window and globe-lamp lighting fixes (ported from larp-more-better #437).
+- `SDL3.dll` is fetched by `configure.cmd` and preloaded before mods load, so gamepad-rumble mods such as ImpulseTriggersVI can hook SDL.
+- Ported from LarpSandwich Native v0.1.7-beta: fixed checkerboard/black water after turning Ray Reconstruction off while in-game; fewer mid-drive hitches (4,264 common pipelines are made ahead at startup, fading objects draw solid for a few frames instead of freezing, and pipeline compiles the game is waiting on get higher CPU priority).
+
 ## Run it
 
 1. Unzip anywhere.
 2. Run `play.cmd`. The first run sets everything up and starts the game:
    - native folder picker for your game folder (remembered in `options.ini`),
-   - downloads `D3D12Core.dll` (required), DLSS and Streamline runtimes into `bin\`, verified by hash,
+   - downloads `D3D12Core.dll` (required), DLSS, Streamline and SDL3 runtimes into `bin\`, verified by hash,
    - builds the shader pack (`render.pack`) from your game copy on this machine,
    - creates `bin\larp.exe` from the game's executable and remembers Series X/S.
    Later runs of `play.cmd` start directly. `configure.cmd` reruns the setup whenever you want to change the folder or re-fetch.

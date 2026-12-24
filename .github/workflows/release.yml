@@ -61,7 +61,7 @@ jobs:
           New-Item -ItemType Directory -Force "$stage/bin/mods", "$stage/scripts" | Out-Null
           Copy-Item target/release/hustler.exe, target/release/hustler_game.dll, target/release/pack-builder.exe "$stage/bin/"
           Copy-Item configure.cmd, play.cmd, README.md $stage/
-          Copy-Item scripts/say.ps1, scripts/get-d3d12.ps1, scripts/get-nvidia-dlss.ps1, scripts/get-streamline.ps1, scripts/configure.ps1, scripts/play.ps1 "$stage/scripts/"
+          Copy-Item scripts/say.ps1, scripts/get-d3d12.ps1, scripts/get-nvidia-dlss.ps1, scripts/get-sdl3.ps1, scripts/get-streamline.ps1, scripts/configure.ps1, scripts/play.ps1 "$stage/scripts/"
           $listing = @('render.pipelines', 'bin/render.pipelines') | Where-Object { Test-Path $_ } | Select-Object -First 1
           if ($listing) {
             Copy-Item $listing "$stage/bin/render.pipelines"
