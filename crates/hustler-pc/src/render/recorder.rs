@@ -1375,21 +1375,37 @@ impl Recorder {
             self.targets.room();
             self.bound.clear();
             let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+            // What Ray Reconstruction would take its guides from, noted only while it watches ([`super::dlss`]).
+            let mut bound_targets: Vec<super::dlss::BoundTarget> = Vec::new();
+            let watching = super::dlss::watching();
             for (i, h) in handles.iter_mut().enumerate().take(colours as usize) {
                 // SAFETY: a target view the engine has bound.
                 let (tex, t) = unsafe { self.targets.get(&r.textures, views[i], false) }?;
                 *h = t.at;
                 self.bound.extend(t.with(&tex));
+                if watching {
+                    let (object, words) = t.shows();
+                    bound_targets.push(super::dlss::BoundTarget {
+                        tex: tex.clone(),
+                        object,
+                        format: words.map_or(tex.title.format, |words| words[0]),
+                    });
+                }
             }
+            let mut depth_object = None;
             let depth = match views[8] {
                 0 => None,
                 v => {
                     // SAFETY: as above.
                     let (tex, t) = unsafe { self.targets.get(&r.textures, v, true) }?;
                     self.bound.extend(t.with(&tex));
+                    depth_object = Some(t.shows().0);
                     Some(t.at)
                 }
             };
+            if watching {
+                super::dlss::note_targets(&bound_targets, depth_object);
+            }
             // SAFETY: descriptors of our own heaps, read during the call.
             unsafe {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));

@@ -314,6 +314,9 @@ fn idle(of: &Setting) -> bool {
     use Target::*;
     let later = [FrameWarp, Sharpening, Sharpener, RayReconstruction, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
+    // (`ray_reconstruction` stays idle until DLSS Ray Reconstruction evaluates here: its capability, feature
+    // creation and G-buffer identification are plumbed in `render::dlss`, but the guide decode pass and camera
+    // matrices are not ported yet, so a dispatch falls back to Super Resolution. See `render::dlss`.)
     // (`frame_generation`/`frame_generator` do something now: with
     // `frame_generator = skodar` Streamline's frame generation runs over
     // DLSS's depth and motion vectors, at the count `frame_generation`

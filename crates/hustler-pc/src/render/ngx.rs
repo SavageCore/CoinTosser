@@ -22,8 +22,12 @@ const VERSION_API: u32 = 0x15;
 const ENGINE_CUSTOM: i32 = 0;
 /// NGX's number for Super Resolution (`NVSDK_NGX_Feature_SuperSampling`): the feature the next slice makes.
 pub(crate) const FEATURE_SUPER_SAMPLING: i32 = 1;
+/// NGX's number for Ray Reconstruction (`NVSDK_NGX_Feature_RayReconstruction`), in `nvngx_dlssd.dll`.
+pub(crate) const FEATURE_RAY_RECONSTRUCTION: i32 = 13;
 /// The library of DLSS Super Resolution that NGX looks for in the model folders.
 const MODEL_LIBRARY: &str = "nvngx_dlss.dll";
+/// The library of DLSS Ray Reconstruction that NGX looks for in the model folders.
+const RR_MODEL_LIBRARY: &str = "nvngx_dlssd.dll";
 
 // ---- What NGX answers --------------------------------------------------------------------------------------------------------------------
 
@@ -332,7 +336,8 @@ impl Map {
 
 // ---- What loading found ------------------------------------------------------------------------------------------------------------------
 
-/// What a capability parameter map says of DLSS Super Resolution (`SuperSampling.*`).
+/// What a capability parameter map says of DLSS Super Resolution (`SuperSampling.*`) and of Ray Reconstruction
+/// (`SuperSamplingDenoising.*`, as the old renderer asks them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Capability {
     /// `SuperSampling.Available`, as NGX gave it (`1`: there).
@@ -341,6 +346,12 @@ pub(crate) struct Capability {
     pub(crate) needs_updated_driver: Option<i32>,
     /// `SuperSampling.FeatureInitResult`, a result code given as a signed integer.
     pub(crate) init_result: Option<i32>,
+    /// `SuperSamplingDenoising.Available` (`1`: Ray Reconstruction's library was found).
+    pub(crate) rr_available: Option<i32>,
+    /// `SuperSamplingDenoising.NeedsUpdatedDriver`.
+    pub(crate) rr_needs_updated_driver: Option<i32>,
+    /// `SuperSamplingDenoising.FeatureInitResult`, as a signed integer.
+    pub(crate) rr_init_result: Option<i32>,
 }
 
 impl Capability {
@@ -353,6 +364,16 @@ impl Capability {
     /// Whether NGX said the driver is too old for Super Resolution.
     pub(crate) fn needs_newer_driver(&self) -> bool {
         self.needs_updated_driver.is_some_and(|v| v != 0)
+    }
+
+    /// Whether NGX said Ray Reconstruction is available.
+    pub(crate) fn rr_available(&self) -> bool {
+        self.rr_available == Some(1)
+    }
+
+    /// Whether NGX said the driver is too old for Ray Reconstruction.
+    pub(crate) fn rr_needs_newer_driver(&self) -> bool {
+        self.rr_needs_updated_driver.is_some_and(|v| v != 0)
     }
 }
 
@@ -398,17 +419,27 @@ impl Ngx {
         self.capability.available() && !self.capability.needs_newer_driver()
     }
 
-    /// One line for the log: the core, the model folders, the maps' layout and what was said of Super Resolution.
+    /// Whether Ray Reconstruction is there, by the capability parameters: available, and the driver new enough. Unlike
+    /// Super Resolution it is not required for [`load`] to hand this back.
+    pub(crate) fn rr_available(&self) -> bool {
+        self.capability.rr_available() && !self.capability.rr_needs_newer_driver()
+    }
+
+    /// One line for the log: the core, the model folders, the maps' layout and what was said of Super Resolution and of
+    /// Ray Reconstruction.
     pub(crate) fn summary(&self) -> String {
         format!(
             "NGX core {}, model folders {}; parameter maps with {}; SuperSampling.Available {:?}, NeedsUpdatedDriver {:?}, \
-             FeatureInitResult {}",
+             FeatureInitResult {}; SuperSamplingDenoising.Available {:?}, NeedsUpdatedDriver {:?}, FeatureInitResult {}",
             self.core,
             shown(&self.models),
             self.layout.name,
             self.capability.available,
             self.capability.needs_updated_driver,
             init_result_text(self.capability.init_result),
+            self.capability.rr_available,
+            self.capability.rr_needs_updated_driver,
+            init_result_text(self.capability.rr_init_result),
         )
     }
 }
@@ -436,6 +467,11 @@ pub(crate) fn loaded() -> Option<&'static Ngx> {
 /// Whether NGX is loaded and Super Resolution is there.
 pub(crate) fn available() -> bool {
     NGX.get().is_some_and(Ngx::available)
+}
+
+/// Whether NGX is loaded and Ray Reconstruction is there.
+pub(crate) fn rr_available() -> bool {
+    NGX.get().is_some_and(Ngx::rr_available)
 }
 
 /// NGX's calls are not thread-safe: every one goes under this. The next slice takes it around its calls.
@@ -557,8 +593,10 @@ fn export_optional(module: usize, name: &CStr) -> Option<usize> {
     export(module, name).ok()
 }
 
-/// The folders beside the program NGX is to search for [`MODEL_LIBRARY`] in, in order: `dlss` first (where `scripts/get-runtimes.ps1` puts
-/// it), then `streamline` (where a release may instead have put it). A folder counts only where the library is in it.
+/// The folders beside the program NGX is to search for its feature libraries in, in order: `dlss` first (where
+/// `scripts/get-runtimes.ps1` puts `nvngx_dlss.dll`, and `nvngx_dlssd.dll` with its `DLSSRR` component), then
+/// `streamline` (where a release may instead have put them). A folder counts only where Super Resolution's library
+/// or Ray Reconstruction's is in it, so a folder holding only the second is still handed to NGX.
 pub(crate) fn model_folders() -> Vec<PathBuf> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -573,8 +611,27 @@ fn model_folders_from(exe_dir: Option<&Path>) -> Vec<PathBuf> {
     ["dlss", "streamline"]
         .into_iter()
         .map(|name| base.join(name))
-        .filter(|folder| folder.join(MODEL_LIBRARY).is_file())
+        .filter(|folder| folder.join(MODEL_LIBRARY).is_file() || folder.join(RR_MODEL_LIBRARY).is_file())
         .collect()
+}
+
+/// Whether `nvngx_dlssd.dll` is in a model folder beside the program (`dlss` first, then `streamline`), or beside
+/// the program itself: whether NGX could find Ray Reconstruction's library at all, as the capability parameters
+/// also say ([`Capability::rr_available`]).
+pub(crate) fn rr_dll_present() -> bool {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    rr_dll_present_from(exe_dir.as_deref())
+}
+
+fn rr_dll_present_from(exe_dir: Option<&Path>) -> bool {
+    let Some(base) = exe_dir else {
+        return false;
+    };
+    ["dlss", "streamline", ""]
+        .into_iter()
+        .any(|name| base.join(name).join(RR_MODEL_LIBRARY).is_file())
 }
 
 /// Which layout the core's parameter maps have: an integer and a float set and read back on a map of its own. None if neither layout reads
@@ -738,6 +795,9 @@ pub(crate) fn load() -> Result<&'static Ngx, String> {
         available: map.get_i32(c"SuperSampling.Available"),
         needs_updated_driver: map.get_i32(c"SuperSampling.NeedsUpdatedDriver"),
         init_result: map.get_i32(c"SuperSampling.FeatureInitResult"),
+        rr_available: map.get_i32(c"SuperSamplingDenoising.Available"),
+        rr_needs_updated_driver: map.get_i32(c"SuperSamplingDenoising.NeedsUpdatedDriver"),
+        rr_init_result: map.get_i32(c"SuperSamplingDenoising.FeatureInitResult"),
     };
     // SAFETY: a map from `capability_params`, which the caller destroys.
     unsafe { destroy(caps) };
@@ -771,4 +831,47 @@ pub(crate) fn load() -> Result<&'static Ngx, String> {
     let _ = NGX.set(ngx);
     NGX.get()
         .ok_or_else(|| "NGX was made but not kept".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_reconstruction_capability_needs_available_and_a_new_enough_driver() {
+        let said = |rr_available, rr_needs_updated_driver| Capability {
+            available: None,
+            needs_updated_driver: None,
+            init_result: None,
+            rr_available,
+            rr_needs_updated_driver,
+            rr_init_result: None,
+        };
+        assert!(said(Some(1), Some(0)).rr_available());
+        assert!(said(Some(1), None).rr_available());
+        assert!(!said(Some(0), Some(0)).rr_available());
+        assert!(!said(None, None).rr_available());
+        // Available with too old a driver: said available, said too old (the [`Ngx`] takes both together).
+        assert!(said(Some(1), Some(1)).rr_available() && said(Some(1), Some(1)).rr_needs_newer_driver());
+    }
+
+    #[test]
+    fn a_folder_with_only_the_ray_reconstruction_library_is_a_model_folder() {
+        let root = std::env::temp_dir().join(format!("hustler-ngx-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dlss, streamline) = (root.join("dlss"), root.join("streamline"));
+        // Neither library anywhere: no folder counts.
+        std::fs::create_dir_all(&dlss).unwrap();
+        std::fs::create_dir_all(&streamline).unwrap();
+        assert!(model_folders_from(Some(&root)).is_empty());
+        assert!(!rr_dll_present_from(Some(&root)));
+        // Streamline alone, holding only nvngx_dlssd.dll, still counts: after dlss.
+        std::fs::write(streamline.join(RR_MODEL_LIBRARY), []).unwrap();
+        assert_eq!(model_folders_from(Some(&root)), vec![streamline.clone()]);
+        assert!(rr_dll_present_from(Some(&root)));
+        // dlss first, holding only the Super Resolution library.
+        std::fs::write(dlss.join(MODEL_LIBRARY), []).unwrap();
+        assert_eq!(model_folders_from(Some(&root)), vec![dlss, streamline]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
