@@ -310,7 +310,7 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
     use Target::*;
-    let later = [Reflex, FrameWarp, Upscaler, UpscalerScale, Sharpening, Sharpener, RayReconstruction, NeuralRendering, NeuralRenderingScale];
+    let later = [Reflex, FrameWarp, Sharpening, Sharpener, RayReconstruction, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
     later.contains(&of.target) || matches!(of.target, FrameGeneration | FrameGenerator | Hdr) || ["sync_interval", "scaling_mode"].contains(&of.key)
 }
@@ -830,8 +830,10 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["reflex", "upscaler", "ray_reconstruction", "neural_rendering", "frame_generation", "hdr", "sync_interval"];
+        let nothing = ["reflex", "ray_reconstruction", "neural_rendering", "frame_generation", "hdr", "sync_interval"];
         assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
+        // (The upscaler and its mode do something now.)
+        assert!(!hidden.contains(&"upscaler") && !hidden.contains(&"upscaler_mode"), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
     }
 }

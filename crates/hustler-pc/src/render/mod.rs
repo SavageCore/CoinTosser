@@ -16,7 +16,7 @@
 //!   barriers between them. [`submit`]: the lists on the card's queues. [`present`]: the end of a frame. [`screen`]: the window.
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
-//! * [`ngx`]: NVIDIA's NGX loaded, and asked whether DLSS Super Resolution is there.
+//! * [`ngx`]: NVIDIA's NGX loaded, and asked whether DLSS Super Resolution is there. [`dlss`]: DLSS in the title's FidelityFX pass.
 mod ahead;
 pub mod bindings;
 pub(crate) mod buffers;
@@ -39,6 +39,7 @@ pub(crate) mod pool;
 pub mod rootsig;
 pub mod values;
 pub(crate) mod decode;
+pub(crate) mod dlss;
 mod ends;
 pub(crate) mod engine;
 mod fast;

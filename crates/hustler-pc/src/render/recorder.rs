@@ -294,7 +294,7 @@ impl Renderer {
     }
 
     /// The texture of an object, if something was done with it so far or is now (`written`: shaders are to write it).
-    fn texture(&self, object: usize, written: bool) -> Option<Arc<Tex>> {
+    pub(crate) fn texture(&self, object: usize, written: bool) -> Option<Arc<Tex>> {
         let there = self.textures.get(object);
         if there.is_some() || !written {
             return there;

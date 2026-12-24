@@ -1,6 +1,7 @@
 //! What stands where the game's program asks for functions that nobody has here (docs/PC_SYSTEM.md, "What nobody has"): the console's library for
-//! requests over the network, AMD's for its upscaler on the console, and single functions of others. Whoever calls one gets an error, and the
-//! log says once which it was.
+//! requests over the network, and single functions of others. Whoever calls one gets an error, and the log says once which it was. The
+//! four functions of AMD's console loader for its upscaler are the exception: they are ours (`render::dlss`), answering the title's
+//! FidelityFX pass where DLSS is wanted and there.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -30,14 +31,33 @@ const PAGES: [&str; 7] = [
 /// (It would open files and addresses by their names, past the engine's own files, and from anywhere.)
 const MEDIA: (&str, &str) = ("MFPlat.DLL", "MFCreateSourceResolver");
 
+/// The upscaler functions of the console's loader that are ours instead of nobody's.
+fn upscaler_places(symbol: &str) -> Option<usize> {
+    Some(match symbol {
+        "ffxCreateContext" => crate::render::dlss::create_context as *const () as usize,
+        "ffxDestroyContext" => crate::render::dlss::destroy_context as *const () as usize,
+        "ffxDispatch" => crate::render::dlss::dispatch as *const () as usize,
+        "ffxQuery" => crate::render::dlss::query as *const () as usize,
+        _ => return None,
+    })
+}
+
 /// The slots of all these, each with something to call.
 pub(super) fn places(info: &ImageInfo) -> Result<Vec<(u32, usize)>, String> {
     let mut slots = Vec::new();
     let mut names = Vec::new();
+    let mut ours = Vec::new();
     let mut take = |library: &str, wanted: &dyn Fn(&str) -> bool| {
         for (slot, symbol) in imports::of_library(info, library).filter(|(_, symbol)| wanted(&symbol.to_string())) {
-            slots.push(slot);
-            names.push(format!("{library}!{symbol}"));
+            let name = symbol.to_string();
+            if library == "amd_fidelityfx_loader_xbox.dll"
+                && let Some(entry) = upscaler_places(&name)
+            {
+                ours.push((slot, entry));
+            } else {
+                slots.push(slot);
+                names.push(format!("{library}!{symbol}"));
+            }
         }
     };
     for library in LIBRARIES {
@@ -47,7 +67,9 @@ pub(super) fn places(info: &ImageInfo) -> Result<Vec<(u32, usize)>, String> {
         take(library, &|name| name.starts_with(begins));
     }
     take("xmem.dll", &|name| PAGES.contains(&name));
-    Ok(slots.into_iter().zip(instead(names)?).collect())
+    let mut all: Vec<(u32, usize)> = slots.into_iter().zip(instead(names)?).collect();
+    all.extend(ours);
+    Ok(all)
 }
 
 /// How many there can be.

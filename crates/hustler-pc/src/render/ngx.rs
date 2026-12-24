@@ -5,11 +5,11 @@
 //! `nvngx_dlss.dll` in a `dlss` folder beside the program (a `streamline` folder there is searched after it), and NGX looks for its feature
 //! libraries in the folders [`load`] hands it.
 //!
-//! Loading is all this is. What the capability parameters say of Super Resolution is kept with the core's functions in [`Ngx`], for the slice
-//! that makes a DLSS feature and evaluates it; no feature is made or evaluated here, and no setting of the player's is read here.
+//! Loading is all this is. What the capability parameters say of Super Resolution is kept with the core's functions in [`Ngx`];
+//! making a feature and evaluating it are in [`super::dlss`], which these functions serve. No setting of the player's is read here.
 
-// Loading is called at startup where DLSS is wanted (in `start`); making a feature and evaluating it are not called yet, so what is here for
-// that slice is still allowed to be unused until it gets there.
+// Loading is called at startup where DLSS is wanted (in `start`); the rest of what is here is for [`super::dlss`], so what it does
+// not call yet is still allowed to be unused until it gets there.
 #![allow(dead_code)]
 
 use std::ffi::{CStr, c_void};
@@ -187,6 +187,9 @@ pub(crate) type EvaluateFeature = unsafe extern "C" fn(
 ) -> u32;
 /// `NVSDK_NGX_D3D12_ReleaseFeature`.
 pub(crate) type ReleaseFeature = unsafe extern "C" fn(handle: *mut c_void) -> u32;
+/// `NVSDK_NGX_D3D12_GetOptimalSettings`, where the core offers it: it reads a parameter map (the output's sizes and the quality
+/// wanted) and writes the render sizes it recommends into the same map.
+pub(crate) type GetOptimalSettings = unsafe extern "C" fn(params: *mut Params) -> u32;
 /// `NVSDK_NGX_D3D12_Shutdown`, where the core offers it.
 type Shutdown = unsafe extern "C" fn() -> u32;
 type LogCallback = unsafe extern "C" fn(message: *const u8, level: u32, feature: i32);
@@ -355,8 +358,8 @@ impl Capability {
 
 /// The core's functions and what its capability parameters said of Super Resolution, once [`load`] has made them ready.
 ///
-/// Held for the slice that makes a DLSS feature: beyond the init, the probe and the capability question of [`load`], no function here is
-/// called yet.
+/// Held for the slice that makes a DLSS feature ([`super::dlss`]): beyond the init, the probe and the capability question of
+/// [`load`], its create and evaluate functions are called from there, under [`lock`].
 pub(crate) struct Ngx {
     /// `NVSDK_NGX_D3D12_Init`, where the core offers it; loading inits by project identifier.
     pub(crate) init: Option<Init>,
@@ -374,6 +377,8 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     /// `NVSDK_NGX_D3D12_ReleaseFeature`.
     pub(crate) release: ReleaseFeature,
+    /// `NVSDK_NGX_D3D12_GetOptimalSettings`, where the core offers it.
+    pub(crate) optimal_settings: Option<GetOptimalSettings>,
     /// `NVSDK_NGX_D3D12_Shutdown`, where the core offers it.
     pub(crate) shutdown: Option<Shutdown>,
     /// Where the core's parameter maps keep each overload in their table.
@@ -632,6 +637,7 @@ pub(crate) fn load() -> Result<&'static Ngx, String> {
     let create = export(module, c"NVSDK_NGX_D3D12_CreateFeature")?;
     let evaluate = export(module, c"NVSDK_NGX_D3D12_EvaluateFeature")?;
     let release = export(module, c"NVSDK_NGX_D3D12_ReleaseFeature")?;
+    let optimal_settings = export_optional(module, c"NVSDK_NGX_D3D12_GetOptimalSettings");
     let shutdown = export_optional(module, c"NVSDK_NGX_D3D12_Shutdown");
     // SAFETY: the core's exports, of these signatures (`nvsdk_ngx.h`).
     let (
@@ -643,6 +649,7 @@ pub(crate) fn load() -> Result<&'static Ngx, String> {
         create,
         evaluate,
         release,
+        optimal_settings,
         shutdown,
     ): (
         Option<Init>,
@@ -653,6 +660,7 @@ pub(crate) fn load() -> Result<&'static Ngx, String> {
         CreateFeature,
         EvaluateFeature,
         ReleaseFeature,
+        Option<GetOptimalSettings>,
         Option<Shutdown>,
     ) = unsafe {
         (
@@ -664,6 +672,7 @@ pub(crate) fn load() -> Result<&'static Ngx, String> {
             std::mem::transmute::<usize, CreateFeature>(create),
             std::mem::transmute::<usize, EvaluateFeature>(evaluate),
             std::mem::transmute::<usize, ReleaseFeature>(release),
+            optimal_settings.map(|f| std::mem::transmute::<usize, GetOptimalSettings>(f)),
             shutdown.map(|f| std::mem::transmute::<usize, Shutdown>(f)),
         )
     };
@@ -752,6 +761,7 @@ pub(crate) fn load() -> Result<&'static Ngx, String> {
         create,
         evaluate,
         release,
+        optimal_settings,
         shutdown,
         layout,
         capability,
