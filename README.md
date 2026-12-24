@@ -44,6 +44,62 @@ This repository contains no game files, game code, game assets, saves, caches or
 
 `docs/history` has what is over: how the way here went, and what was tried.
 
+## What has changed
+
+Against the d137 source copy above (plus skodar's D3D12 note; his prebuilt-binaries commit is not
+taken — binaries do not belong in git):
+
+- **DLSS Super Resolution, Native to Ultra Performance** — NGX evaluated at the title's
+  FidelityFX pass, with the mode ladder (DLAA at native) through NGX optimal sizes and a
+  scaled-size fallback.
+- **Ray Reconstruction and Beer RR** — decoded G-buffer guides, camera matrices from the title's
+  viewport record, and bias masks; `beer_rr` composites raw reflections on, RT blend off, RT ultra.
+- **Skodar frame generation** — Streamline's proxy swap chain (DLSS-G plus Reflex through
+  Streamline), eight-present retention of the tagged copies. Needs hardware-accelerated GPU
+  scheduling.
+- **NVIDIA Reflex** — NVAPI low-latency/boost sleep and latency markers around tick, submit and
+  present; deferred to Streamline's Reflex while skodar generation runs.
+- **Native by default** — the title draws at the full output size unless `LARP_PC_SCALE` says
+  otherwise (the DLSS mode above is a separate knob and is unchanged).
+- **Pipelines before play, held at loading** — every known pipeline is compiled before the title
+  starts (quitting keeps what is prepared), and while pipelines are being made at the load screen
+  the title is held there until the queue has been empty for three seconds. A compiling banner
+  shows over the picture meanwhile.
+- **Blocky shadows fixed** — kept pipeline blobs are named by their static-sampler places, so a
+  blob written under a different place assignment is never read back.
+- **The shader pack is made here** — `tools/pack-builder` rebuilds `render.pack` from your game
+  copy (see the gaps below); no hand-carried prebuilt pack is needed.
+- **F9 figures** — the title's own rate leads, with the presented rate in brackets while frame
+  generation runs; the full page also shows the internal render size.
+- **Setup scripts** — `play.cmd` configures on first run (native folder picker into
+  `options.ini`, per-runtime fetchers in `scripts\get-*.ps1`, pack build, `pc-program` make,
+  Series choice) and launches directly after; the Ultimate Edition and Vice City Pack are
+  unlocked by default, and configure clones the VISE profile keyed to the generated `larp.exe`
+  so VISE attaches.
+- **Release CI** — a tag on `dev` builds and publishes a zip (GitHub) with the included mods
+  (Exit Game, GTA+ Unlock, RSG Account, Quicksave) fetched from their latest releases and
+  hash-verified; no supplied pack and no NVIDIA binaries in git.
+
+### Known gaps
+
+- 58 listed compute programs are not yet translated by the local pack builder (translator limits:
+  memory-by-address `u253` programs, descriptor-as-data programs, and one lane-pair group-barrier
+  program — the ray-tracing/structure-building ones whose supplied-pack code was hand-written).
+  Their pipelines do not draw; a supplied pack still covers them via `LARP_PC_RENDER_PACK`.
+  Closing this in `larp-shader` is the next pack-builder work.
+- Beer RR's raw-reflection trace chain, the RR hit-distance input, and the mask responsivity mode
+  are not ported (bias masks only; hit distance binds null, as in the old renderer's no-hit path).
+  RR evaluates on the decoded guides.
+- Skodar's camera constants are projection-only with assumed FOV/near/far (no title camera is
+  extracted), so generated frames are weakest at disocclusions.
+- The other frame-generator choices (`dlss`, `fsr`, `xess`) are visible in the menu but not wired
+  in this program; Reflex 2 Frame Warp is not ported.
+- Pipelines first created in play (outside the recorded list) still compile at first use, with
+  waits up to five seconds; non-lassing-sampler pipelines are recompiled each run.
+- `render.pipelines` is a recording, not generated locally: supply one with `--pipelines`, or the
+  renderer learns its own list on this PC as it runs.
+- 8×8 blocky lamp/headlight tiles at night persist (also seen on other runners; separate issue).
+
 ## Where it comes from, and the licence
 
 Hustler began as a fork of [VODKA](https://github.com/skuza-oss/vodka) (from its v0.7.0, by skuza and its contributors), which is itself a fork of
