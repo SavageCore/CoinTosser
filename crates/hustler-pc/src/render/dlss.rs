@@ -8,6 +8,13 @@
 //!
 //! Where DLSS is not wanted, or NGX is not loaded, or anything here fails, the title keeps its own upscaler (mode 6) as it had it:
 //! the pick is only turned to 7 while [`active`], and a failure latches that off ([`BROKEN`]) so the next pick is 6 again.
+//!
+//! Ray Reconstruction (`ray_reconstruction = on`, which needs DLSS Super Resolution above) is plumbed the same way and no
+//! further, yet: NGX's Ray Reconstruction capability and library are asked for ([`super::ngx`]), the recorder notes the
+//! title's G-buffer when it binds it ([`note_targets`], by the old renderer's formats), and a dispatch that finds the
+//! guides latches Ray Reconstruction off with the reason why — the guide decode pass and the camera matrices Ray
+//! Reconstruction takes are not carried here yet — while Super Resolution below evaluates exactly as before. The setting
+//! stays idle in `crate::settings` until Ray Reconstruction actually evaluates.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -50,6 +57,21 @@ const PRESET_L: u32 = 12;
 /// `NVSDK_NGX_PerfQuality_Value_DLAA` and `_MaxQuality`.
 const DLAA: i32 = 5;
 const MAX_QUALITY: i32 = 2;
+/// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default`: NGX picks the model (as the old renderer passes it where
+/// no driver version is known to it).
+const RR_PRESET_DEFAULT: u32 = 0;
+
+/// The six Ray Reconstruction render-preset hints at `preset`, as the old renderer sets them.
+fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
+    [
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", preset),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", preset),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", preset),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", preset),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", preset),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", preset),
+    ]
+}
 /// A gap between dispatches over this restarts DLSS's history, as in the old renderer.
 const PAUSED: Duration = Duration::from_secs(1);
 
@@ -60,6 +82,23 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// nothing has failed yet. Read at every pick, so a change in the settings counts at the next frame reset.
 pub(crate) fn active() -> bool {
     !BROKEN.load(Relaxed) && crate::settings::wanted(Target::Upscaler) == Some(1.0) && ngx::available()
+}
+
+/// Ray Reconstruction failed (or is known to be unavailable) once: Super Resolution goes on without it.
+static RR_BROKEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the recorder is to note the title's G-buffer binds for Ray Reconstruction ([`note_targets`]): set at a
+/// dispatch while Ray Reconstruction is wanted with DLSS and not latched off, so binds go unexamined otherwise.
+static RR_WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the player asked for Ray Reconstruction (`ray_reconstruction = on`).
+pub(crate) fn rr_wanted() -> bool {
+    crate::settings::wanted(Target::RayReconstruction) == Some(1.0)
+}
+
+/// Whether the recorder notes G-buffer binds now ([`RR_WATCHING`]).
+pub(crate) fn watching() -> bool {
+    RR_WATCHING.load(Relaxed)
 }
 
 /// One dispatch, as the title describes it: its texture objects, sizes, jitter and scalars, and what its context was made with.
@@ -82,6 +121,10 @@ pub(crate) struct Ask {
     /// Whether the exposure texture is bound (the old renderer's contract: not when the preset exposes by itself).
     pub(crate) bind_exposure: bool,
     pub(crate) auto_exposure: bool,
+    /// The dispatch's near and far planes, as the title states them (0x19C, 0x1A0).
+    pub(crate) planes: [f32; 2],
+    /// The dispatch's vertical field of view, in radians (0x1A4).
+    pub(crate) fov: f32,
 }
 
 /// One dispatch with its textures found: the card's resources DLSS reads and writes.
@@ -103,6 +146,12 @@ pub(crate) struct Inputs {
     pub(crate) max_render: [u32; 2],
     pub(crate) bind_exposure: bool,
     pub(crate) auto_exposure: bool,
+    /// The title's depth object, as named in the dispatch: what a noted G-buffer pairs by.
+    pub(crate) depth_object: usize,
+    /// The title's motion-vector object, likewise.
+    pub(crate) vectors_object: usize,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
 }
 
 /// One dispatch's depth and motion vectors, kept for the present that
@@ -147,6 +196,257 @@ pub(crate) fn note_captured(captured: Captured) {
 /// Takes what [`note_captured`] noted, for a present.
 pub(crate) fn take_captured() -> Option<Captured> {
     CAPTURED.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+// ---- The title's G-buffer, noted for Ray Reconstruction ----------------------------------------------------------------------------------
+//
+// The old renderer's evidence (`larp-gpu`'s `gbuffer`): its opaque deferred pass binds six colour targets
+// `[29, 28, 28, 28, 34, 28]` with depth — formats below — and slots 0 (diffuse albedo), 1 (normals with smoothness)
+// and 2 (specular albedo) are the guides, slot 4 the motion vectors the dispatch names. The recorder notes such a
+// bind ([`note_targets`], called in `super::recorder` where the targets are bound), and a dispatch takes the guides
+// of the fresh pass that wrote its own motion vectors and depth. What is missing in Hustler is everything after the
+// identification: the decode of the three slots into the textures Ray Reconstruction takes, and the camera matrices
+// (see [`note_rr_blocker`]).
+
+/// DXGI formats of the title's deferred pass (old renderer's).
+const RGBA8_UNORM: u32 = 28;
+const RGBA8_UNORM_SRGB: u32 = 29;
+const RG16_FLOAT: u32 = 34;
+/// The G-buffer's colour targets, and the slot of its motion vectors.
+const COLOUR_TARGETS: usize = 6;
+const MOTION_SLOT: usize = 4;
+/// The slots the guides are read from: albedo, normals with smoothness, specular.
+const GUIDE_SLOTS: [usize; 3] = [0, 1, 2];
+/// Frames a G-buffer seen stays good for the upscaling (old renderer's).
+const FRESH_FRAMES: u64 = 1;
+/// G-buffers kept sight of, as the old renderer keeps them.
+const KEPT_GBUFFERS: usize = 8;
+
+/// Whether a bound target set (eight colour formats, then depth's presence) is the title's G-buffer: RGBA8 (sRGB or
+/// not) in slots 0 to 3 and 5, RG16F in slot 4, nothing in 6 and 7, with depth.
+fn is_gbuffer(formats: &[u32; 9]) -> bool {
+    let rgba8 = |f: u32| f == RGBA8_UNORM || f == RGBA8_UNORM_SRGB;
+    (0..COLOUR_TARGETS).all(|s| if s == MOTION_SLOT { formats[s] == RG16_FLOAT } else { rgba8(formats[s]) })
+        && formats[COLOUR_TARGETS..8].iter().all(|&f| f == 0)
+        && formats[8] != 0
+}
+
+/// Whether a G-buffer seen at frame `seen` of `size` can guide an upscaling at frame `now` of a `render` scene.
+fn usable(seen: u64, now: u64, size: [u32; 2], render: [u32; 2]) -> Result<(), &'static str> {
+    if now.saturating_sub(seen) > FRESH_FRAMES {
+        return Err("no G-buffer bound in the last frames");
+    }
+    if size[0] < render[0] || size[1] < render[1] {
+        return Err("the G-buffer is smaller than the scene");
+    }
+    Ok(())
+}
+
+/// Each guide covers the active render rectangle.
+fn guides_cover(sizes: [[u32; 2]; 3], render: [u32; 2]) -> bool {
+    sizes.iter().all(|[w, h]| *w >= render[0] && *h >= render[1])
+}
+
+/// A G-buffer pass pairs with a dispatch when the motion vectors and depth it bound are the dispatch's own objects.
+fn pairs(seen: (usize, usize), dispatch: (usize, usize)) -> bool {
+    seen.0 != 0 && seen.1 != 0 && seen == dispatch
+}
+
+#[derive(Clone, Copy)]
+struct Sighting {
+    frame: u64,
+    size: [u32; 2],
+    own: bool,
+}
+
+fn area(size: [u32; 2]) -> u64 {
+    u64::from(size[0]) * u64::from(size[1])
+}
+
+/// Which sighting guides an upscaling: its own fresh pass first (smallest that fits), else the freshest largest
+/// fresh pass, as the old renderer picks.
+fn pick(seen: &[Sighting], now: u64, render: [u32; 2]) -> Result<usize, &'static str> {
+    let fresh = |s: &Sighting| usable(s.frame, now, s.size, render).is_ok();
+    let best = seen
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.own && fresh(s))
+        .min_by_key(|(_, s)| (now.saturating_sub(s.frame), area(s.size)));
+    if let Some((at, _)) = best {
+        return Ok(at);
+    }
+    if seen.is_empty() {
+        return Err("no G-buffer bound yet");
+    }
+    if let Some(s) = seen.iter().filter(|s| s.own).max_by_key(|s| s.frame) {
+        return usable(s.frame, now, s.size, render).and(Err("no G-buffer bound in the last frames"));
+    }
+    seen.iter()
+        .enumerate()
+        .filter(|(_, s)| fresh(s))
+        .min_by_key(|(_, s)| (now.saturating_sub(s.frame), std::cmp::Reverse(area(s.size))))
+        .map(|(at, _)| at)
+        .ok_or("no G-buffer pass wrote the dispatch's motion vectors and depth")
+}
+
+/// One colour target as the recorder bound it: its texture, the title's object behind the view, and the format the
+/// view binds it in (the view's own format where it has one, else the texture's description's).
+pub(crate) struct BoundTarget {
+    pub(crate) tex: Arc<Tex>,
+    pub(crate) object: usize,
+    pub(crate) format: u32,
+}
+
+/// A G-buffer bind the recorder noted: the guide textures, whether the albedo target was bound sRGB, its size and frame.
+struct Seen {
+    guides: [Arc<Tex>; 3],
+    sizes: [[u32; 2]; 3],
+    albedo_srgb: bool,
+    frame: u64,
+    vectors: usize,
+    depth: usize,
+}
+
+static SEEN: Mutex<Vec<Seen>> = Mutex::new(Vec::new());
+
+fn keep(all: &mut Vec<Seen>, seen: Seen) {
+    if let Some(at) = all.iter().position(|s| s.sizes[0] == seen.sizes[0] && s.vectors == seen.vectors && s.depth == seen.depth) {
+        all[at] = seen;
+        return;
+    }
+    if all.len() >= KEPT_GBUFFERS
+        && let Some((at, frame, size)) = all.iter().enumerate().min_by_key(|(_, s)| (s.frame, area(s.sizes[0]))).map(|(at, s)| (at, s.frame, area(s.sizes[0])))
+    {
+        // A smaller pass of the same frame never evicts a larger one kept (the old renderer's).
+        if frame == seen.frame && size > area(seen.sizes[0]) {
+            return;
+        }
+        all.swap_remove(at);
+    }
+    all.push(seen);
+}
+
+/// Colour (and depth) targets were bound (`super::recorder`): kept, where they are the G-buffer ([`is_gbuffer`]),
+/// with the frame they were bound in. Nothing is kept while [`watching`] is false.
+pub(crate) fn note_targets(colours: &[BoundTarget], depth: Option<usize>) {
+    if !watching() {
+        return;
+    }
+    let mut formats = [0u32; 9];
+    for (i, t) in colours.iter().take(8).enumerate() {
+        formats[i] = t.format;
+    }
+    formats[8] = u32::from(depth.is_some());
+    if !is_gbuffer(&formats) {
+        return;
+    }
+    let mut guides = Vec::with_capacity(3);
+    let mut sizes = [[0u32; 2]; 3];
+    for (slot, size) in GUIDE_SLOTS.iter().zip(&mut sizes) {
+        let Some(t) = colours.get(*slot) else { return };
+        let Ok(width) = u32::try_from(t.tex.title.width) else { return };
+        *size = [width, t.tex.title.height];
+        guides.push(t.tex.clone());
+    }
+    let Some(vectors) = colours.get(MOTION_SLOT).map(|t| t.object) else { return };
+    let seen = Seen {
+        guides: [guides[0].clone(), guides[1].clone(), guides[2].clone()],
+        sizes,
+        albedo_srgb: formats[0] == RGBA8_UNORM_SRGB,
+        frame: super::frames::now(),
+        vectors,
+        depth: depth.unwrap_or(0),
+    };
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if all.is_empty() {
+        tracing::info!(size = format_args!("{}x{}", seen.sizes[0][0], seen.sizes[0][1]), formats = format_args!("{formats:?}"), "DLSS Ray Reconstruction: the title's G-buffer found (its guides would come from it)");
+    }
+    keep(&mut all, seen);
+}
+
+/// The G-buffer guides for a `render`-sized dispatch naming motion vectors `vectors` and depth `depth`; why not, if
+/// there are none fresh and covering it.
+pub(crate) struct Guides {
+    /// Diffuse albedo, normals with smoothness, specular albedo, as the title bound them (not yet decoded).
+    pub(crate) targets: [Arc<Tex>; 3],
+    /// The albedo target was bound sRGB.
+    pub(crate) albedo_srgb: bool,
+    /// The albedo target's size.
+    pub(crate) size: [u32; 2],
+}
+
+fn guides_for(render: [u32; 2], vectors: usize, depth: usize) -> Result<Guides, &'static str> {
+    let all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let sightings: Vec<Sighting> = all
+        .iter()
+        .map(|s| Sighting { frame: s.frame, size: s.sizes[0], own: pairs((s.vectors, s.depth), (vectors, depth)) })
+        .collect();
+    let at = pick(&sightings, super::frames::now(), render)?;
+    let seen = &all[at];
+    if !guides_cover(seen.sizes, render) {
+        return Err("a guide is missing or smaller than the scene");
+    }
+    Ok(Guides { targets: seen.guides.clone(), albedo_srgb: seen.albedo_srgb, size: seen.sizes[0] })
+}
+
+/// Ray Reconstruction's step at a dispatch, said (and latched) once: its library and capability first, then the
+/// guides, then what is not ported. `(latch, why)`: a latch ends the asking for this run; a missing guide does not.
+fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs) -> Option<(bool, String)> {
+    if !ngx.rr_available() {
+        let cap = &ngx.capability;
+        return Some((
+            true,
+            format!(
+                "DLSS Ray Reconstruction unavailable (SuperSamplingDenoising.Available {:?}, NeedsUpdatedDriver {:?}, \
+                 FeatureInitResult {}; nvngx_dlssd.dll beside the program in dlss\\ or streamline\\: {})",
+                cap.rr_available,
+                cap.rr_needs_updated_driver,
+                ngx::init_result_text(cap.rr_init_result),
+                ngx::rr_dll_present(),
+            ),
+        ));
+    }
+    match guides_for(input.render, input.vectors_object, input.depth_object) {
+        Err(why) => Some((false, why.to_owned())),
+        Ok(guides) => Some((
+            true,
+            format!(
+                "the title's G-buffer guides were identified ({}x{} at render {}x{}, albedo sRGB {}, guide textures {:?}) \
+                 but the guide decode pass and the camera matrices (WorldToViewMatrix, ViewToClipMatrix) are not ported to \
+                 Hustler yet; the dispatch's planes {:?} and fov {} give the projection only",
+                guides.size[0],
+                guides.size[1],
+                input.render[0],
+                input.render[1],
+                guides.albedo_srgb,
+                guides.targets.iter().map(|t| t.id).collect::<Vec<_>>(),
+                input.planes,
+                input.fov,
+            ),
+        )),
+    }
+}
+
+/// The last Ray Reconstruction fallback reason said.
+static RR_FELL_BACK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Notes (once per reason) and, where permanent, latches Ray Reconstruction off. Super Resolution is untouched.
+fn note_rr_blocker(ngx: &ngx::Ngx, input: &Inputs) {
+    if !rr_wanted() || RR_BROKEN.load(Relaxed) {
+        return;
+    }
+    let Some((latch, why)) = rr_blocker(ngx, input) else { return };
+    {
+        let mut said = RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner());
+        if said.as_deref() != Some(why.as_str()) {
+            *said = Some(why.clone());
+            tracing::info!(why, "DLSS Ray Reconstruction: Super Resolution fallback");
+        }
+    }
+    if latch && !RR_BROKEN.swap(true, Relaxed) {
+        RR_WATCHING.store(false, Relaxed);
+        tracing::warn!(why, "DLSS Ray Reconstruction: latched off for this run; Super Resolution is unchanged");
+    }
 }
 
 /// The title's FidelityFX context, as [`create_context`] made it.
@@ -499,8 +799,11 @@ pub(crate) extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         max_render: ctx.max_render,
         bind_exposure: exposure_given && !by_itself,
         auto_exposure: ctx.flags & FFX_AUTO_EXPOSURE != 0 || !exposure_given || by_itself,
+        planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+        fov: read(desc, 0x1A4),
     };
     let was_active = active();
+    RR_WATCHING.store(rr_wanted() && was_active && !RR_BROKEN.load(Relaxed), Relaxed);
     match super::hooks::dlss_evaluate(ask) {
         Ok(()) => {
             let n = ctx.dispatches.fetch_add(1, Relaxed) + 1;
@@ -677,6 +980,7 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
 
 /// Makes the feature for `input` on `list` if it is not there yet, sets every parameter of this dispatch, and evaluates it.
 fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -> Result<(), String> {
+    note_rr_blocker(ngx, input);
     let quality = sr_quality(input.render, input.upscale);
     let flags = create_flags(input);
     let wanted_render = [input.max_render[0].max(input.render[0]), input.max_render[1].max(input.render[1])];
@@ -685,7 +989,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -
     let at = match made.iter().position(|f| f.wanted_render == wanted_render && f.upscale == input.upscale && f.flags == flags && f.quality == quality) {
         Some(at) => at,
         None => {
-            let (handle, params) = create(list, ngx, wanted_render, input.upscale, flags, quality)?;
+            let (handle, params) = create(list, ngx, wanted_render, input.upscale, flags, quality, ngx::FEATURE_SUPER_SAMPLING, false)?;
             made.push(Feature { wanted_render, upscale: input.upscale, flags, quality, handle, params, evaluated: false });
             made.len() - 1
         }
@@ -719,9 +1023,20 @@ fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -
     Ok(())
 }
 
-/// Makes one feature on `list` for a render size up to `wanted_render` and an output of `upscale`. Returns its handle and the
-/// parameter map made for it, which the caller keeps with the feature.
-fn create(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, wanted_render: [u32; 2], upscale: [u32; 2], flags: i32, quality: i32) -> Result<(usize, usize), String> {
+/// Makes one feature (`feature`: Super Resolution or Ray Reconstruction, `rr` saying which parameters it takes) on
+/// `list` for a render size up to `wanted_render` and an output of `upscale`. Returns its handle and the parameter
+/// map made for it, which the caller keeps with the feature. Ray Reconstruction's own creation parameters are set
+/// here, where a raw-reflection route would add its flags next.
+fn create(
+    list: &ID3D12GraphicsCommandList7,
+    ngx: &ngx::Ngx,
+    wanted_render: [u32; 2],
+    upscale: [u32; 2],
+    flags: i32,
+    quality: i32,
+    feature: i32,
+    rr: bool,
+) -> Result<(usize, usize), String> {
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
     let result = unsafe { (ngx.allocate)(&mut params) };
@@ -739,20 +1054,29 @@ fn create(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, wanted_render: [u32
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for (hint, preset) in [
-        (c"DLSS.Hint.Render.Preset.DLAA", PRESET_K),
-        (c"DLSS.Hint.Render.Preset.UltraQuality", PRESET_K),
-        (c"DLSS.Hint.Render.Preset.Quality", PRESET_K),
-        (c"DLSS.Hint.Render.Preset.Balanced", PRESET_K),
-        (c"DLSS.Hint.Render.Preset.Performance", PRESET_M),
-        (c"DLSS.Hint.Render.Preset.UltraPerformance", PRESET_L),
-    ] {
-        map.set_u32(hint, preset);
+    if rr {
+        map.set_i32(c"DLSS.Denoise.Mode", 1);
+        map.set_u32(c"DLSS.Roughness.Mode", 1);
+        map.set_u32(c"DLSS.Use.HW.Depth", 1);
+        for (hint, preset) in rr_preset_hints(RR_PRESET_DEFAULT) {
+            map.set_u32(hint, preset);
+        }
+    } else {
+        for (hint, preset) in [
+            (c"DLSS.Hint.Render.Preset.DLAA", PRESET_K),
+            (c"DLSS.Hint.Render.Preset.UltraQuality", PRESET_K),
+            (c"DLSS.Hint.Render.Preset.Quality", PRESET_K),
+            (c"DLSS.Hint.Render.Preset.Balanced", PRESET_K),
+            (c"DLSS.Hint.Render.Preset.Performance", PRESET_M),
+            (c"DLSS.Hint.Render.Preset.UltraPerformance", PRESET_L),
+        ] {
+            map.set_u32(hint, preset);
+        }
     }
     let mut handle = std::ptr::null_mut();
     let raw = list.as_raw();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(raw, ngx::FEATURE_SUPER_SAMPLING, params, &mut handle) };
+    let result = unsafe { (ngx.create)(raw, feature, params, &mut handle) };
     if !ngx::succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
@@ -763,6 +1087,7 @@ fn create(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, wanted_render: [u32
         output = format_args!("{}x{}", upscale[0], upscale[1]),
         perf_quality = quality,
         flags = format_args!("{flags:#x}"),
+        ray_reconstruction = rr,
         "DLSS: feature made"
     );
     Ok((handle as usize, params as usize))
@@ -812,5 +1137,74 @@ mod tests {
     fn exposure_follows_the_contract() {
         assert!(sr_auto_exposure(3));
         assert!(!sr_auto_exposure(MAX_QUALITY));
+    }
+
+    #[test]
+    fn the_gbuffer_is_recognised_by_its_formats() {
+        let mut f = [29, 28, 28, 28, 34, 28, 0, 0, 45];
+        assert!(is_gbuffer(&f));
+        f[0] = 28;
+        assert!(is_gbuffer(&f));
+        // Without depth, a seventh target, RG16F last, the decals' six RGBA8, the lit scene's targets: not it.
+        assert!(!is_gbuffer(&[29, 28, 28, 28, 34, 28, 0, 0, 0]));
+        assert!(!is_gbuffer(&[29, 28, 28, 28, 34, 28, 28, 0, 45]));
+        assert!(!is_gbuffer(&[28, 28, 28, 28, 28, 34, 0, 0, 45]));
+        assert!(!is_gbuffer(&[29, 28, 28, 28, 28, 28, 0, 0, 45]));
+        assert!(!is_gbuffer(&[10, 42, 0, 0, 0, 0, 0, 0, 45]));
+    }
+
+    #[test]
+    fn a_gbuffer_guides_while_fresh_and_large_enough() {
+        assert!(usable(100, 100, [1707, 960], [1707, 960]).is_ok());
+        assert!(usable(100, 100 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_ok());
+        assert!(usable(100, 101 + FRESH_FRAMES, [2560, 1440], [1707, 960]).is_err());
+        assert!(usable(100, 100, [1280, 720], [1707, 960]).is_err());
+        assert!(guides_cover([[2560, 1440]; 3], [2560, 1440]));
+        assert!(!guides_cover([[2560, 1440], [2559, 1440], [2560, 1440]], [2560, 1440]));
+        assert!(!guides_cover([[2560, 1440], [2560, 1440], [2560, 1439]], [2560, 1440]));
+    }
+
+    #[test]
+    fn a_pass_pairs_only_by_the_dispatchs_vectors_and_depth() {
+        assert!(pairs((0x40, 0x80), (0x40, 0x80)));
+        assert!(!pairs((0x40, 0x81), (0x40, 0x80)));
+        assert!(!pairs((0x41, 0x80), (0x40, 0x80)));
+        assert!(!pairs((0x41, 0x81), (0x40, 0x80)));
+        assert!(!pairs((0, 0x80), (0, 0x80)));
+    }
+
+    #[test]
+    fn an_own_pass_beats_a_newer_or_larger_pass_that_is_not_own() {
+        let render = [1707, 960];
+        let at = |frame, size, own| Sighting { frame, size, own };
+        assert_eq!(pick(&[at(100, [2560, 1440], false), at(100, [1707, 960], true)], 100, render), Ok(1));
+        assert_eq!(pick(&[at(100, [3840, 2160], false), at(100, [2560, 1440], true)], 100, render), Ok(1));
+        assert_eq!(pick(&[at(99, [2560, 1440], true), at(100, [2560, 1440], false)], 100, render), Ok(0));
+        assert_eq!(pick(&[at(100, [2560, 1440], false), at(99, [1707, 960], true), at(100, [512, 512], false)], 100, render), Ok(1));
+    }
+
+    #[test]
+    fn without_any_own_pass_the_freshest_largest_fitting_pass_is_taken() {
+        let render = [1707, 960];
+        let at = |frame, size, own| Sighting { frame, size, own };
+        let probe = at(100, [512, 512], false);
+        let mirror = at(100, [1707, 960], false);
+        let resolve = at(100, [2560, 1440], false);
+        let last = at(99, [3840, 2160], false);
+        assert_eq!(pick(&[probe, mirror, resolve, last], 100, render), Ok(2));
+        assert_eq!(pick(&[probe, last], 100, render), Ok(1));
+        assert!(pick(&[probe], 100, render).is_err());
+        assert!(pick(&[at(98, [2560, 1440], false)], 100, render).is_err());
+        assert!(pick(&[resolve, at(98, [2560, 1440], true)], 100, render).is_err());
+        assert!(pick(&[resolve, at(100, [1280, 720], true)], 100, render).is_err());
+    }
+
+    #[test]
+    fn ray_reconstruction_hints_default_to_the_ngxs_own_model() {
+        let hints = rr_preset_hints(RR_PRESET_DEFAULT);
+        assert_eq!(hints.len(), 6);
+        assert!(hints.iter().all(|&(_, preset)| preset == RR_PRESET_DEFAULT));
+        assert_eq!(hints[0].0.to_str().unwrap(), "RayReconstruction.Hint.Render.Preset.DLAA");
+        assert_eq!(hints[5].0.to_str().unwrap(), "RayReconstruction.Hint.Render.Preset.UltraPerformance");
     }
 }

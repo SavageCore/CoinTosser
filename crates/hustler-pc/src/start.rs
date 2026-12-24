@@ -131,6 +131,9 @@ fn game(at: &Folders) -> Result<Game, String> {
 /// title's own upscaler is the one used.
 fn load_ngx_if_dlss_wanted() {
     if settings::wanted(Target::Upscaler) != Some(1.0) {
+        if crate::render::dlss::rr_wanted() {
+            tracing::warn!("DLSS Ray Reconstruction: ray_reconstruction = on needs upscaler = dlss; it is ignored");
+        }
         return;
     }
     match render::ngx::load() {

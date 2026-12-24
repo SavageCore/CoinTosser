@@ -81,6 +81,12 @@ impl Target {
     pub(crate) fn with<'a>(&'a self, tex: &'a Arc<Tex>) -> impl Iterator<Item = Bound> + 'a {
         self.bound.iter().map(|&(range, layout)| Bound { tex: tex.clone(), range, layout })
     }
+
+    /// The title's texture object behind the view, and the view's own words where it has them: what a bind is
+    /// recognised by beyond the texture itself (formats, in [`super::dlss`]'s G-buffer).
+    pub(crate) fn shows(&self) -> (usize, Option<[u32; 6]>) {
+        (self.shows.object, self.shows.words)
+    }
 }
 
 struct Small {

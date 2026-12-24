@@ -231,6 +231,10 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         max_render: ask.max_render,
         bind_exposure: ask.bind_exposure,
         auto_exposure: ask.auto_exposure,
+        depth_object: ask.depth,
+        vectors_object: ask.vectors,
+        planes: ask.planes,
+        fov: ask.fov,
     };
     let mut textures = vec![color, depth.clone(), vectors.clone(), output];
     textures.extend(exposure);
