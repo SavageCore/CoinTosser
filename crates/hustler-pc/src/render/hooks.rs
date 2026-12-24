@@ -232,7 +232,7 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         bind_exposure: ask.bind_exposure,
         auto_exposure: ask.auto_exposure,
     };
-    let mut textures = vec![color, depth, vectors, output];
+    let mut textures = vec![color, depth.clone(), vectors.clone(), output];
     textures.extend(exposure);
     let mut evaluated = Err("DLSS: no list of ours could be had for it".to_owned());
     // SAFETY: the caller's; the list is ours, opened by `aside`, and the textures are at home in it.
@@ -241,7 +241,21 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
             evaluated = super::dlss::run(list, &input);
         })
     };
-    if ran { evaluated } else { Err("DLSS: no list of ours could be had for it".into()) }
+    let done = if ran { evaluated } else { Err("DLSS: no list of ours could be had for it".into()) };
+    // (Skodar's: a dispatch that evaluated gives the present its depth and
+    // motion vectors to copy. Nothing a failed one said is kept.)
+    if done.is_ok() && super::skodar::capturing() {
+        super::dlss::note_captured(super::dlss::Captured {
+            depth: depth.clone(),
+            vectors: vectors.clone(),
+            render: ask.render,
+            jitter: ask.jitter,
+            mv_scale: ask.mv_scale,
+            reset: ask.reset,
+            flags: ask.flags,
+        });
+    }
+    done
 }
 
 /// Runs `f` for a hook that is not about a context.

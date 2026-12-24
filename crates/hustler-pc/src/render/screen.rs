@@ -30,7 +30,14 @@ use crate::system::{self, window};
 use crate::title::get;
 
 /// Buffers of the window: one is on the screen, one waits for it, one is drawn into.
+/// (Three is also what Streamline's swap chain wants while Skodar is in.)
 const BUFFERS: u32 = 3;
+/// The vertical field of view, radians, Skodar's constants are made with
+/// while this renderer extracts no camera of the title's: 54 degrees, the
+/// nominal vertical angle of a 16:9 picture the title's own lens work
+/// references (`engine::view_angle`). The far plane beside it is endless,
+/// as the projection Skodar makes of them allows.
+const SKODAR_FOV_Y: f32 = 0.942_477_8;
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
@@ -150,14 +157,19 @@ impl Screen {
             let white = if c.white > 0.0 { format!(", in HDR with white at {} nits", c.white) } else { String::new() };
             format!("{}x{} of format {}{}{white}", c.size[0], c.size[1], c.format.0, if c.tears { ", not held by the screen's refresh" } else { "" })
         });
-        format!(
+        let mut line = format!(
             "screen: {} frames shown, {} with something laid over the picture ({chain}); {:.1} ms in that; {} lists; not shown: {:?}",
             s.shown,
             s.covered,
             s.microseconds as f64 / 1000.0,
             s.air.all.len(),
             s.whys
-        )
+        );
+        let shown = super::skodar::shown_each();
+        if shown > 1 {
+            line.push_str(&format!("; Skodar (Streamline) showed {shown} for the last frame"));
+        }
+        line
     }
 }
 
@@ -217,6 +229,21 @@ impl State {
             self.air.settle(&self.queue)?;
             chain.change(&self.device, size, format)?;
         }
+        // Skodar's, where Streamline's swap chain is in and frames are asked
+        // for: the dispatch DLSS evaluated this frame gave its depth and
+        // motion vectors to copy (see `super::dlss::Captured`), and the
+        // copies are made on this list below. Without Streamline, or with
+        // nothing asked for, nothing here is taken or made.
+        let skodar_count = if super::skodar::asked() { super::skodar::wanted_count() } else { 0 };
+        let skodar_tagging = super::skodar::ready() && (skodar_count > 0 || super::skodar::generating() > 0);
+        let captured = if super::skodar::ready() { super::dlss::take_captured() } else { None };
+        let copies = match (&captured, skodar_count) {
+            (Some(cap), count) if count > 0 => {
+                super::skodar::next_set(&self.device, cap.depth.viewed(false, 0), cap.vectors.viewed(false, 0), size, format)
+            }
+            _ => None,
+        };
+        let mut hudless_ok = false;
         let n = self.air.open(&self.device)?;
         let flight = &mut self.air.all[n];
         let list = flight.list.clone();
@@ -241,6 +268,25 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
+            // Skodar's copies, on this list in front of the present: the
+            // depth and motion vectors copied whole, and the colour without
+            // the interface (the picture alone, no panels) drawn into the
+            // HUD-less copy. Streamline reads them after the present.
+            if let (Some(cap), Some(set)) = (&captured, &copies) {
+                super::skodar::record_copies_begin(&list, set, cap.depth.viewed(false, 0), cap.vectors.viewed(false, 0));
+                list.CopyResource(&set.depth, cap.depth.viewed(false, 0));
+                list.CopyResource(&set.vectors, cap.vectors.viewed(false, 0));
+                let bare = Laid {
+                    under: Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT },
+                    over: None,
+                    white: chain.white,
+                };
+                match self.pass.draw(&self.device, &list, n as u32, set.hudless_view, size, format, &bare) {
+                    Ok(()) => hudless_ok = true,
+                    Err(why) => note(&mut self.whys, format!("Skodar's colour without the interface: {why}")),
+                }
+                super::skodar::record_copies_end(&list, set, cap.depth.viewed(false, 0), cap.vectors.viewed(false, 0));
+            }
             let mut now = Use::Target;
             let read = if self.shots.wants(frame) {
                 barrier(&list, buffer, now, Use::CopiedFrom);
@@ -255,14 +301,50 @@ impl State {
         flight.pictures.push(picture);
         self.covered += u64::from(over.is_some());
         flight.pictures.extend(over.map(|(t, ..)| t));
+        // (The depth and motion vectors the copies were taken from stay
+        // with the list, as the pictures do; the copies themselves are
+        // kept for eight presents in `super::skodar`.)
+        if let Some(cap) = &captured {
+            flight.pictures.push(cap.depth.clone());
+            flight.pictures.push(cap.vectors.clone());
+        }
         self.air.fly(n, &self.queue)?;
         self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
+        // Skodar's tag for this present, in front of it: depth, motion
+        // vectors and the HUD-less colour with the constants DLSS's
+        // dispatch said (no camera of the title's is extracted here, so
+        // the projection-only constants of `super::skodar`, with the
+        // field of view above and an endless far plane). With nothing
+        // asked for, this turns Streamline's generation off.
+        if skodar_tagging {
+            super::skodar::keep(copies.as_ref());
+            let skodar_frame = match (&captured, &copies) {
+                (Some(cap), Some(set)) => Some(super::skodar::Frame {
+                    depth: &set.depth,
+                    vectors: &set.vectors,
+                    render: cap.render,
+                    vectors_size: cap.render,
+                    vectors_scale: cap.mv_scale,
+                    jitter: cap.jitter,
+                    reset: cap.reset,
+                    planes: [0.1, f32::INFINITY],
+                    fov: SKODAR_FOV_Y,
+                    depth_inverted: cap.depth_inverted(),
+                    vectors_jittered: cap.vectors_jittered(),
+                    camera: None,
+                    hudless: hudless_ok.then_some((&set.hudless, super::skodar::INPUT_STATE)),
+                }),
+                _ => None,
+            };
+            super::skodar::present(frame, skodar_frame.as_ref(), size, BUFFERS, skodar_count);
+        }
         if let Some((bytes, footprint)) = read {
             self.air.settle(&self.queue)?;
             let shot = Shot { size, format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
             self.shots.take(frame, shot);
         }
         chain.present()?;
+        super::skodar::presented();
         self.shown += 1;
         frames::shown();
         Ok(())
@@ -576,14 +658,28 @@ impl Chain {
                 Flags: flags(tears).0 as u32,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?;
+            // (With Skodar in: through Streamline's proxy of the factory and
+            // on its queue proxy, so the swap chain is Streamline's and it
+            // shows the generated frames. Where a proxy was refused, as
+            // before, on the queue that submitted the lists.)
+            let by_skodar = factory.cast::<IDXGIFactory2>().ok().and_then(|f| super::skodar::swap_chain_factory(&f));
+            let swap = match by_skodar.map(|(proxy, proxy_queue)| proxy.CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())) {
+                Some(Ok(swap)) => {
+                    super::skodar::swap_chain_made(true, None);
+                    swap
+                }
+                Some(Err(e)) => {
+                    super::skodar::swap_chain_made(false, Some(&e));
+                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?
+                }
+                None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?,
+            };
             // (Alt+Enter is the window's own affair: what DXGI makes of it shows nothing of a chain like this.)
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
                 tracing::warn!("PC renderer: DXGI still handles Alt+Enter: {e}");
             }
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
             Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
         };
         chain.take(device)?;
@@ -617,6 +713,8 @@ impl Chain {
 
     /// The engine's picture has another size or format. (The card is through with every present.)
     fn change(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(), String> {
+        // (Skodar starts anew at the next tagged frame, its copies let go.)
+        super::skodar::resizing();
         self.targets.clear();
         // SAFETY: nobody has a buffer any more.
         unsafe { self.swap.ResizeBuffers(BUFFERS, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;

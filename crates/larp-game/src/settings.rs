@@ -56,7 +56,9 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
-    /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them (`larp_gpu::dlssfg` in the old renderer,
+    /// `hustler_pc::render::skodar` for Skodar here): 1 DLSS, 2 FSR,
+    /// 3 XeSS, 4 Skodar (DLSS through Streamline).
     FrameGenerator,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
@@ -565,9 +567,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside hustler.exe; takes effect on restart).",
+        about: "What generates the pictures between the title's frames: DLSS (Streamline; RTX 40/50), FSR (2x on any card), XeSS (2x, 4x on Intel Arc; files in xess\\), or Skodar (DLSS through Streamline's own swap chain; needs HAGS and the streamline\\ files beside hustler.exe; to or from it takes effect at the next start).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0), c("skodar", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },

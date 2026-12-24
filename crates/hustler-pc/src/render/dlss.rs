@@ -10,7 +10,7 @@
 //! the pick is only turned to 7 while [`active`], and a failure latches that off ([`BROKEN`]) so the next pick is 6 again.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use larp_game::settings::Target;
@@ -18,6 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface as _;
 
 use super::ngx::{self, Map};
+use super::textures::Tex;
 
 // FidelityFX API (`ffx_api.h`, `ffx_upscale.h`), as the old renderer reads them.
 const FFX_OK: u32 = 0;
@@ -102,6 +103,50 @@ pub(crate) struct Inputs {
     pub(crate) max_render: [u32; 2],
     pub(crate) bind_exposure: bool,
     pub(crate) auto_exposure: bool,
+}
+
+/// One dispatch's depth and motion vectors, kept for the present that
+/// follows it: Skodar's Streamline frame generation tags copies of them
+/// (made at the present, in [`super::skodar`]), so the textures are noted
+/// here with what the dispatch said of them. Depth and vectors are at the
+/// render size, as the dispatch checks them.
+pub(crate) struct Captured {
+    pub(crate) depth: Arc<Tex>,
+    pub(crate) vectors: Arc<Tex>,
+    /// Render size, in pixels.
+    pub(crate) render: [u32; 2],
+    pub(crate) jitter: [f32; 2],
+    /// Multiplies the motion vectors into render pixels.
+    pub(crate) mv_scale: [f32; 2],
+    pub(crate) reset: bool,
+    /// The context's create flags (`FFX_DEPTH_INVERTED`, `FFX_MV_JITTERED`).
+    pub(crate) flags: u32,
+}
+
+impl Captured {
+    /// The depth is inverted, as the context was made.
+    pub(crate) fn depth_inverted(&self) -> bool {
+        self.flags & FFX_DEPTH_INVERTED != 0
+    }
+
+    /// The motion vectors are jittered, as the context was made.
+    pub(crate) fn vectors_jittered(&self) -> bool {
+        self.flags & FFX_MV_JITTERED != 0
+    }
+}
+
+/// The last dispatch noted for a present, until the screen takes it
+/// ([`take_captured`]). One dispatch comes to a present.
+static CAPTURED: Mutex<Option<Captured>> = Mutex::new(None);
+
+/// Notes a dispatch's depth and motion vectors for the next present.
+pub(crate) fn note_captured(captured: Captured) {
+    *CAPTURED.lock().unwrap_or_else(PoisonError::into_inner) = Some(captured);
+}
+
+/// Takes what [`note_captured`] noted, for a present.
+pub(crate) fn take_captured() -> Option<Captured> {
+    CAPTURED.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
 /// The title's FidelityFX context, as [`create_context`] made it.
