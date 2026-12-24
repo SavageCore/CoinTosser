@@ -26,7 +26,7 @@ Then run `play.cmd`. The first run sets everything up (run `configure.cmd` again
 
 `play.cmd` is the launch from then on; `configure.cmd` reruns the setup whenever you want to change the folder or re-fetch. The first start prepares about 100,000 graphics programs before the game begins; that takes a
 while once. Optional pre-warm without playing: `compile-all.cmd` compiles every known pipeline on all CPU threads, then exits — run it after
-a driver update or after moving the folder. `play.cmd` turns Windows Developer Mode off when it finds it on (one administrator prompt; Developer Mode disables the DirectX shader cache fast path, so driver-side compiles would repeat every start), and do not delete the caches (`cache\pipelines\pc` here and
+a driver update or after moving the folder. `play.cmd` turns Windows Developer Mode off when it finds it on (one administrator prompt; Developer Mode disables the DirectX shader cache fast path, so driver-side compiles would repeat every start), and applies the ASLR mitigations for the `no low addresses` startup error when none are recorded yet. The one-click full versions are `fix-stutter.cmd` (Developer Mode off, old `finished-*`/`ready-*` pipeline markers moved aside, every pipeline recompiled) and `no-low-addresses-fix.cmd` (the ASLR mitigations on demand). Do not delete the caches (`cache\pipelines\pc` here and
 `%LOCALAPPDATA%\D3DSCache`).
 
 Hustler makes a PC program of one title's Xbox Series executable, from a copy you supply. The title's own code runs as it is, since both machines

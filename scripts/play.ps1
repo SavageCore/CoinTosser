@@ -107,6 +107,27 @@ try {
         }
     }
 
+    # The "no low addresses are too few" startup error (render::space) comes from forced-relocation
+    # ASLR squeezing the low address space the title's allocations need: Bottom-up + high-entropy
+    # ASLR on larp.exe leaves room. Apply it when no per-exe mitigation is recorded yet (one
+    # administrator prompt, once); no-low-addresses-fix.cmd does the same on demand.
+    $ifeo = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\larp.exe'
+    if (-not (Get-ItemProperty -Path $ifeo -Name 'MitigationOptions' -ErrorAction SilentlyContinue).MitigationOptions) {
+        Write-Host '  applying the low-address ASLR fix for larp.exe (one administrator prompt, once) ...'
+        try {
+            $shell = (Get-Command 'pwsh.exe' -ErrorAction SilentlyContinue).Source
+            if (-not $shell) { $shell = 'powershell.exe' }
+            $fixCmd = "Set-ProcessMitigation -Name 'larp.exe' -Enable BottomUp,HighEntropy; Set-ProcessMitigation -Name 'larp.exe' -Disable ForceRelocateImages; Set-ProcessMitigation -Name 'hustler.exe' -Enable BottomUp,HighEntropy; Set-ProcessMitigation -Name 'hustler.exe' -Disable ForceRelocateImages"
+            $p = Start-Process -FilePath $shell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$fixCmd`"" -Verb RunAs -Wait -PassThru -ErrorAction Stop
+            if ($p.ExitCode -ne 0) { throw "mitigation exit $($p.ExitCode)" }
+        } catch { }
+        if ((Get-ItemProperty -Path $ifeo -Name 'MitigationOptions' -ErrorAction SilentlyContinue).MitigationOptions) {
+            Write-Host '  low-address ASLR fix applied.'
+        } else {
+            Write-Host '  could not apply the low-address ASLR fix: run no-low-addresses-fix.cmd once as administrator. The game starts either way.' -ForegroundColor Yellow
+        }
+    }
+
     foreach ($dir in @('data', 'cache', 'logs')) {
         $path = Join-Path $here $dir
         if (-not (Test-Path $path)) { New-Item -ItemType Directory -Path $path | Out-Null }
