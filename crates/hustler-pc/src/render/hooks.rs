@@ -364,7 +364,8 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     // Resolution below is untouched either way.
     let rr_on = super::dlss::rr_wanted() && !super::dlss::rr_broken();
     let guides = rr_on.then(|| super::dlss::guides_for(ask.render, ask.vectors, ask.depth).ok()).flatten();
-    let camera = rr_on.then(|| title_camera(ask)).flatten();
+    // (XeSS frame generation wants the camera too, with its constants.)
+    let camera = (rr_on || super::xess::capturing()).then(|| title_camera(ask)).flatten();
     // (What the reflections left this frame, noted at their passes: the hit snapshot, the water and
     // glass. Absent pieces are left unbound in the decode, never a reason to fail this dispatch.)
     let extras = rr_on.then(|| super::rrhit::find(ask.render, &vectors, super::frames::now()));
@@ -417,9 +418,9 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         })
     };
     let done = if ran { evaluated } else { Err("DLSS: no list of ours could be had for it".into()) };
-    // (Skodar's: a dispatch that evaluated gives the present its depth and
-    // motion vectors to copy. Nothing a failed one said is kept.)
-    if done.is_ok() && super::skodar::capturing() {
+    // (Skodar's and XeSS's: a dispatch that evaluated gives the present its
+    // depth and motion vectors to copy. Nothing a failed one said is kept.)
+    if done.is_ok() && (super::skodar::capturing() || super::xess::capturing()) {
         super::dlss::note_captured(super::dlss::Captured {
             depth: depth.clone(),
             vectors: vectors.clone(),
@@ -428,6 +429,7 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
             mv_scale: ask.mv_scale,
             reset: ask.reset,
             flags: ask.flags,
+            camera,
         });
     }
     done

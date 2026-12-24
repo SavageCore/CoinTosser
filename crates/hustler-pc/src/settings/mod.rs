@@ -242,6 +242,8 @@ fn tell(o: &Opt) {
         Target::Field { .. } if o.def.key == "frame_rate" => crate::render::frames::limit(value.map(|v| v.round() as u32)),
         // (Given to the driver at once where the device is there, else when it is made: see `render::reflex`.)
         Target::Reflex => crate::render::reflex::set_value(value),
+        // (The frame generator changing may let NVAPI Reflex rest or take its mode back.)
+        Target::FrameGenerator | Target::FrameGeneration => crate::render::reflex::rest(),
         Target::DisplayMode => crate::system::window::covers(value != Some(0.0)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
@@ -624,7 +626,9 @@ fn idle(of: &Setting) -> bool {
     // (`frame_generation`/`frame_generator` do something now: with
     // `frame_generator = skodar` Streamline's frame generation runs over
     // DLSS's depth and motion vectors, at the count `frame_generation`
-    // asks for, read at every present (`render::skodar`). Choosing Skodar
+    // asks for, read at every present (`render::skodar`); with `xess`,
+    // Intel's swap chain stands in for the window's and counts at once
+    // (`render::xess`) unless Skodar started this run. Choosing Skodar
     // while the game runs is kept for the next start, as Streamline has
     // to be in before the device is made; see `choose`.)
     later.contains(&of.target) || matches!(of.target, Hdr) || ["sync_interval", "scaling_mode"].contains(&of.key)
@@ -659,6 +663,13 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
     }
+    // (XeSS FG is not there where its library is not: refused here, before the choice is taken. The
+    // asking loads the library once, as `render::xess` says.)
+    if o.def.target == Target::FrameGenerator && pick.is_some_and(|i| o.def.choices[i].value == crate::render::xess::GENERATOR_XESS) {
+        if let Some(why) = crate::render::xess::why_not() {
+            return Err(format!("it cannot make them here: {why}"));
+        }
+    }
     o.pick = pick;
     let def = o.def;
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
@@ -667,6 +678,14 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     {
         tracing::info!(
             "settings: frame_generator = skodar: Streamline must go in before the graphics device is made, so this takes effect at the next start"
+        );
+    }
+    if def.target == Target::FrameGenerator
+        && pick.is_some_and(|i| def.choices[i].value == crate::render::xess::GENERATOR_XESS)
+        && crate::render::skodar::capturing()
+    {
+        tracing::info!(
+            "settings: frame_generator = xess: Skodar's Streamline is in before the graphics device in this run, so this takes effect at the next start"
         );
     }
     if def.target.in_block() && !matches!(def.when, When::Start(_)) {

@@ -62,6 +62,9 @@ taken — binaries do not belong in git):
 - **Skodar frame generation** — Streamline's proxy swap chain (DLSS-G plus Reflex through
   Streamline), eight-present retention of the tagged copies. Needs hardware-accelerated GPU
   scheduling.
+- **XeSS frame generation** — `frame_generator = xess` in F10 replaces the window's swap chain
+  with Intel's (2x on NVIDIA/AMD, more on Intel Arc), live. Needs `libxess_fg.dll` +
+  `libxell.dll` in `xess\` beside `hustler.exe` (or `LARP_XESS_PATH`).
 - **NVIDIA Reflex** — NVAPI low-latency/boost sleep and latency markers around tick, submit and
   present; deferred to Streamline's Reflex while skodar generation runs.
 - **Native by default** — the title draws at the full output size unless `LARP_PC_SCALE` says

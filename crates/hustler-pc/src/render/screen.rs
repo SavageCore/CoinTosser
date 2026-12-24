@@ -169,6 +169,10 @@ impl Screen {
         if shown > 1 {
             line.push_str(&format!("; Skodar (Streamline) showed {shown} for the last frame"));
         }
+        let intel_shown = super::xess::shown_each();
+        if intel_shown > 1 {
+            line.push_str(&format!("; XeSS showed {intel_shown} for the last frame"));
+        }
         line
     }
 }
@@ -211,11 +215,19 @@ impl State {
         // (More than one over the picture never comes.)
         let over = planes.iter().enumerate().find(|&(i, _)| i != under).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
         let size = [picture.title.width as u32, picture.title.height];
+        // (Intel's makes them in the window's own buffers, NVIDIA's in Streamline's proxy of them.)
+        let intel = if super::xess::capturing() && super::xess::most() > 0 { super::skodar::wanted_count() } else { 0 };
+        if self.chain.as_ref().is_some_and(|c| c.intel.is_some() != (intel > 0)) {
+            // (A window has the buffers of one kind at a time; the card is through with every present.)
+            self.air.settle(&self.queue)?;
+            self.chain = None;
+            super::skodar::resizing();
+        }
         let window = match &self.chain {
             Some(chain) => chain.window,
             None => {
                 let window = (self.window)(size).ok_or("there is no window")?;
-                self.chain = Some(Chain::new(&self.device, &self.queue, window, size, format)?);
+                self.chain = Some(Chain::new(&self.device, &self.queue, window, size, format, intel)?);
                 window
             }
         };
@@ -227,8 +239,17 @@ impl State {
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if (chain.size, chain.format) != (size, format) {
             self.air.settle(&self.queue)?;
-            chain.change(&self.device, size, format)?;
+            if chain.intel.is_some() {
+                // (Intel's swap chain is made again at the new size, never resized.)
+                let window = chain.window;
+                self.chain = None;
+                super::skodar::resizing();
+                self.chain = Some(Chain::new(&self.device, &self.queue, window, size, format, intel)?);
+            } else {
+                chain.change(&self.device, size, format)?;
+            }
         }
+        let chain = self.chain.as_mut().ok_or("there is no window")?;
         // Skodar's, where Streamline's swap chain is in and frames are asked
         // for: the dispatch DLSS evaluated this frame gave its depth and
         // motion vectors to copy (see `super::dlss::Captured`), and the
@@ -236,8 +257,9 @@ impl State {
         // nothing asked for, nothing here is taken or made.
         let skodar_count = if super::skodar::asked() { super::skodar::wanted_count() } else { 0 };
         let skodar_tagging = super::skodar::ready() && (skodar_count > 0 || super::skodar::generating() > 0);
-        let captured = if super::skodar::ready() { super::dlss::take_captured() } else { None };
-        let copies = match (&captured, skodar_count) {
+        let intel_chain = chain.intel.is_some();
+        let captured = if super::skodar::ready() || intel_chain { super::dlss::take_captured() } else { None };
+        let copies = match (&captured, skodar_count + if intel_chain { intel } else { 0 }) {
             (Some(cap), count) if count > 0 => {
                 super::skodar::next_set(&self.device, cap.depth.viewed(false, 0), cap.vectors.viewed(false, 0), size, format)
             }
@@ -249,17 +271,17 @@ impl State {
         let list = flight.list.clone();
         // SAFETY: a plain query.
         let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
-        let (buffer, view) = &chain.targets[turn];
+        let (buffer, view) = { let (buffer, view) = &chain.targets[turn]; (buffer.clone(), *view) };
         let panes = (self.over)(size);
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
-            barrier(&list, buffer, Use::Shown, Use::Target);
+            barrier(&list, &buffer, Use::Shown, Use::Target);
             let laid = Laid {
                 under: Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT },
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
                 white: chain.white,
             };
-            self.pass.draw(&self.device, &list, n as u32, *view, size, format, &laid)?;
+            self.pass.draw(&self.device, &list, n as u32, view, size, format, &laid)?;
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, chain.white));
@@ -287,15 +309,27 @@ impl State {
                 }
                 super::skodar::record_copies_end(&list, set, cap.depth.viewed(false, 0), cap.vectors.viewed(false, 0));
             }
+            // (Intel's: what it needs of this frame, on this list after the copies; without a frame's, this one is shown as it is.)
+            if let Some(proxy) = &mut chain.intel {
+                let of = match (&captured, &copies) {
+                    (Some(cap), Some(set)) => super::xess::Frame::of(cap, set),
+                    _ => None,
+                };
+                let (shown, shown_state) = match (&copies, hudless_ok) {
+                    (Some(set), true) => (&set.hudless, super::skodar::INPUT_STATE as i32),
+                    _ => (&picture.resource, D3D12_RESOURCE_STATE_COMMON.0),
+                };
+                proxy.frame(&list, shown, size, format, shown_state, intel, of);
+            }
             let mut now = Use::Target;
             let read = if self.shots.wants(frame) {
-                barrier(&list, buffer, now, Use::CopiedFrom);
+                barrier(&list, &buffer, now, Use::CopiedFrom);
                 now = Use::CopiedFrom;
-                Some(read_back(&self.device, &list, buffer)?)
+                Some(read_back(&self.device, &list, &buffer)?)
             } else {
                 None
             };
-            barrier(&list, buffer, now, Use::Shown);
+            barrier(&list, &buffer, now, Use::Shown);
             read
         };
         flight.pictures.push(picture);
@@ -316,8 +350,10 @@ impl State {
         // the projection-only constants of `super::skodar`, with the
         // field of view above and an endless far plane). With nothing
         // asked for, this turns Streamline's generation off.
-        if skodar_tagging {
+        if intel_chain {
             super::skodar::keep(copies.as_ref());
+        }
+        if skodar_tagging {
             let skodar_frame = match (&captured, &copies) {
                 (Some(cap), Some(set)) => Some(super::skodar::Frame {
                     depth: &set.depth,
@@ -636,10 +672,13 @@ struct Chain {
     targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
     /// As [`Laid::white`].
     white: f32,
+    /// The buffers are of Intel's frame generation. (Last: it goes after everything of theirs.)
+    intel: Option<super::xess::Proxy>,
 }
 
 impl Chain {
-    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT) -> Result<Chain, String> {
+    /// `intel`: so many pictures Intel's frame generation is to make between two; if it cannot, these are plain buffers.
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, intel: u32) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
@@ -658,21 +697,31 @@ impl Chain {
                 Flags: flags(tears).0 as u32,
                 ..Default::default()
             };
-            // (With Skodar in: through Streamline's proxy of the factory and
-            // on its queue proxy, so the swap chain is Streamline's and it
-            // shows the generated frames. Where a proxy was refused, as
-            // before, on the queue that submitted the lists.)
-            let by_skodar = factory.cast::<IDXGIFactory2>().ok().and_then(|f| super::skodar::swap_chain_factory(&f));
-            let swap = match by_skodar.map(|(proxy, proxy_queue)| proxy.CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())) {
-                Some(Ok(swap)) => {
-                    super::skodar::swap_chain_made(true, None);
-                    swap
+            // (With XeSS FG asked for: Intel's swap chain stands in for the
+            // window's own and shows the generated frames. Where Intel's
+            // cannot be made, plain buffers as before, Skodar's included.)
+            let theirs = if intel > 0 { super::xess::Proxy::new(device, queue, hwnd, &desc, &factory, intel).ok() } else { None };
+            let (swap, intel) = match theirs {
+                Some((swap, proxy)) => (swap, Some(proxy)),
+                None => {
+                    // (With Skodar in: through Streamline's proxy of the factory and
+                    // on its queue proxy, so the swap chain is Streamline's and it
+                    // shows the generated frames. Where a proxy was refused, as
+                    // before, on the queue that submitted the lists.)
+                    let by_skodar = factory.cast::<IDXGIFactory2>().ok().and_then(|f| super::skodar::swap_chain_factory(&f));
+                    let swap = match by_skodar.map(|(proxy, proxy_queue)| proxy.CreateSwapChainForHwnd(&proxy_queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())) {
+                        Some(Ok(swap)) => {
+                            super::skodar::swap_chain_made(true, None);
+                            swap
+                        }
+                        Some(Err(e)) => {
+                            super::skodar::swap_chain_made(false, Some(&e));
+                            factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?
+                        }
+                        None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?,
+                    };
+                    (swap, None)
                 }
-                Some(Err(e)) => {
-                    super::skodar::swap_chain_made(false, Some(&e));
-                    factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?
-                }
-                None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?,
             };
             // (Alt+Enter is the window's own affair: what DXGI makes of it shows nothing of a chain like this.)
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
@@ -680,7 +729,7 @@ impl Chain {
             }
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, intel }
         };
         chain.take(device)?;
         tracing::info!(
@@ -730,7 +779,7 @@ impl Chain {
         self.tears && !window::larger_than_screen(self.size)
     }
 
-    fn present(&self) -> Result<(), String> {
+    fn present(&mut self) -> Result<(), String> {
         let (interval, how) = match (wants_refresh(), self.past_refresh()) {
             (true, _) => (1, DXGI_PRESENT(0)),
             (false, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
@@ -739,7 +788,14 @@ impl Chain {
         // (Reflex: this frame's submission ends and its present begins here.)
         let frame = super::reflex::present_begin();
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
-        let shown = unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"));
+        let show = {
+            let swap = self.swap.clone();
+            move || unsafe { swap.Present(interval, how) }.ok().map_err(err("a present"))
+        };
+        let shown = match &mut self.intel {
+            Some(proxy) => proxy.presenting(show),
+            None => show(),
+        };
         super::reflex::present_end(frame);
         shown
     }
