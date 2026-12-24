@@ -1317,12 +1317,24 @@ mod tiled_shadow_tests {
             Some(super::Rule::LanePairs),
             "constant-cost RT local shadow classifier paired by default"
         );
-        // The four other #432 routes, plus the translated fallback for plain Cascades.
+        // The four other #432 routes stay on the guarded form.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {
+                  0xfa0bd10a35bfef3c] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
+        // Plain Cascades: paired via the Sandwich `TILED_SHADOW_PAIRS` port
+        // (LarpSandwich_Native 78d455d/b6d1064; see `whole.rs`), and off the
+        // guarded list in `stripped_gone.rs`, unlike the paired writers above.
+        assert_eq!(
+            super::rule_of(0x191e_caed_66ee_a3b1),
+            Some(super::Rule::LanePairs),
+            "plain Cascades paired by default (Sandwich port)"
+        );
+        assert!(
+            !stripped_gone_of(0x191e_caed_66ee_a3b1),
+            "plain Cascades left the guarded list with the Sandwich port"
+        );
     }
 
     #[test]

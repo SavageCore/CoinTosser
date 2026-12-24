@@ -28,6 +28,8 @@
     // and change their fingerprint in that form: they stay paired.
     // Misc and MiscHair went back to pairs the same day: Misc measured 0.055 -> 0.132 ms a
     // frame in the city in the plain form (its 64-lane ballots each cost a group barrier).
+    // CascadesAlpha, MiscAlpha and MiscHairAlpha went back to pairs later, with the
+    // Sandwich port below (and plain Cascades joined them).
     (0x65de113e23fa4fdd, Rule::LanePairs), // CS_ShadowRenderTiledMisc
     (0x240cb516c1af0bc3, Rule::LanePairs), // CS_ShadowRenderTiledMiscHair
     (0x466ec41d3f9d24c0, Rule::LanePairs), // CS_ShadowRenderTiledMiscPPPC
@@ -35,6 +37,19 @@
     (0xb4b0427232707598, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairPPPC
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
+
+    // From LarpSandwich_Native (MochaMishu/LarpSandwich_Native) at 8f9599c,
+    // `crates/larp-shader/src/emit/by_hash/tiled_shadow_pairs.rs` (their commits
+    // 78d455d v0.1.4, "191ecaed blocky sun shadows (pack v6)", and b6d1064
+    // v0.1.5, "RTX 40 shadow & pack v7 fixes"): the rest of that list. The three
+    // Alpha writers above the PPPC group went back to pairs here (against the
+    // 12-19 note above), and plain Cascades takes pairs for the first time.
+    // In Sandwich the list is gated at runtime (`LARP_TILED_SHADOWS`); here, as
+    // with the entries above, it is an unconditional `LanePairs` rule.
+    (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
+    (0x31d703207b51549a, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlpha
+    (0x1d44a723bdebbf27, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlpha
+    (0x191ecaed66eea3b1, Rule::LanePairs), // CS_ShadowRenderTiledCascades
 
     // Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1).
     // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
