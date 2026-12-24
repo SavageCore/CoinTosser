@@ -17,11 +17,11 @@ jobs:
       matrix:
         include:
           - label: avx2
-            rustflags: "-C target-cpu=x86-64-v3"
+            cpu: x86-64-v3
           - label: zen4
-            rustflags: "-C target-cpu=znver4"
+            cpu: znver4
           - label: zen5
-            rustflags: "-C target-cpu=znver5"
+            cpu: znver5
     defaults:
       run:
         shell: pwsh
@@ -43,9 +43,12 @@ jobs:
           toolchain: "1.98.1"
 
       - name: Build (${{ matrix.label }})
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --locked -p hustler-game -p pack-builder
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc -O tools/ci/rustc-cpu-wrapper.rs -o "$env:TEMP/rustc-cpu-wrapper.exe"
+          $env:RUSTC_WRAPPER = "$env:TEMP/rustc-cpu-wrapper.exe"
+          $env:HUSTLER_CPU = '${{ matrix.cpu }}'
+          cargo build --release --locked -p hustler-game -p pack-builder
 
       - name: Stage package
         run: |
@@ -86,7 +89,7 @@ jobs:
             $want = ((Get-Content $sideFile -Raw).Trim() -split '\s+')[0]
             $got = (Get-FileHash $to -Algorithm SHA256).Hash
             if ($got -ine $want) { throw "$File hash mismatch: want $want, got $got" }
-            Write-Output "verified $File ($Repo $($rel.tag_name))"
+            Write-Host "verified $File ($Repo $($rel.tag_name))"
             $to
           }
           foreach ($dll in @(
