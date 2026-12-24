@@ -85,6 +85,28 @@ try {
     $env:LARP_DSTORAGE_CACHE_GB = '15'
     if ($series -eq 's') { $env:LARP_CONSOLE = 'series-s' }
 
+    # Developer Mode disables the DirectX shader cache fast path, so driver compiles would
+    # repeat every start: turn it off when it is on. It needs administrator permission (one
+    # UAC prompt); not getting it only costs the repeats, so the game starts either way.
+    $devKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+    $devMode = (Get-ItemProperty -Path $devKey -Name 'AllowDevelopmentWithoutDevLicense' -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+    if ($devMode -eq 1) {
+        Write-Host '  Windows Developer Mode is on (it disables the DirectX shader cache): turning it off ...'
+        try {
+            $regKey = 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+            foreach ($name in @('AllowDevelopmentWithoutDevLicense', 'AllowAllTrustedApps')) {
+                $p = Start-Process -FilePath 'reg.exe' -ArgumentList @('add', $regKey, '/v', $name, '/t', 'REG_DWORD', '/d', '0', '/f') -Verb RunAs -Wait -PassThru -ErrorAction Stop
+                if ($p.ExitCode -ne 0) { throw "reg.exe exit $($p.ExitCode)" }
+            }
+        } catch { }
+        $devMode = (Get-ItemProperty -Path $devKey -Name 'AllowDevelopmentWithoutDevLicense' -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+        if ($devMode -eq 1) {
+            Write-Host '  could not turn Developer Mode off: turn it off in Windows Settings -> System -> For developers. The game starts either way; shader compiles will repeat every start.' -ForegroundColor Yellow
+        } else {
+            Write-Host '  Developer Mode off.'
+        }
+    }
+
     foreach ($dir in @('data', 'cache', 'logs')) {
         $path = Join-Path $here $dir
         if (-not (Test-Path $path)) { New-Item -ItemType Directory -Path $path | Out-Null }

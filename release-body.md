@@ -21,7 +21,7 @@ Native PC runner for your own Xbox Series copy of GTA VI (build 1.0.2.1). No gam
 
 ## Notes
 
-- Windows and your own game copy (build 1.0.2.1) are required. Keep Windows Developer Mode off and keep the caches (`cache\pipelines\pc` and `%LOCALAPPDATA%\D3DSCache`): Developer Mode disables the DirectX shader cache fast path.
+- Windows and your own game copy (build 1.0.2.1) are required. `play.cmd` turns Windows Developer Mode off when it finds it on (one administrator prompt; Developer Mode disables the DirectX shader cache fast path, so driver-side compiles would repeat every start). Keep the caches (`cache\pipelines\pc` and `%LOCALAPPDATA%\D3DSCache`).
 - DLSS Super Resolution / Ray Reconstruction, skodar frame generation and Reflex need an NVIDIA RTX card and the fetched runtimes; frame generation also needs hardware-accelerated GPU scheduling (HAGS) on.
 - F9 shows the figures (native and presented fps, render resolution); F10 is Hustler's own settings menu. Settings live in `data\7952987A\settings.ini`.
 - Only bundled mod in `bin\mods\`: [Quicksave](https://github.com/SavageCore/larp-quicksave), fetched from its latest release, hash-verified. Drop your own DLLs there too. The GTA+ unlock, the Rockstar account reward and Exit Game are built into Hustler itself, on by default — turn them off in F10 (`gta_plus_unlock`, `rsg_account_reward`, `exit_game_menu`).
