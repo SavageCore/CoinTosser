@@ -15,8 +15,10 @@
 //!
 //! Not ported from the old pass: its responsivity mode (`R16_FLOAT`,
 //! `DLSSD.ResponsivityMask` — the old default is bias, which is what is
-//! bound here) and its fused colour sanitisation (`WRITE_COLOR`): the
-//! evaluation gets the title's colour as it stands. With neither mask
+//! bound here, and LarpSandwich Native binds null there too) and its fused
+//! colour sanitisation (`WRITE_COLOR`): the guide decode sanitises the
+//! colour instead ([`super::rrdecode`]), as LarpSandwich Native's does, and
+//! the evaluation gets that. With neither mask
 //! input present no pass runs and the bias parameter is null, as in the
 //! old renderer's `off` mode; a mask pass that cannot be made likewise
 //! leaves the parameter null rather than Ray Reconstruction itself.

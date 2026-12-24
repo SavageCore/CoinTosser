@@ -24,13 +24,21 @@
 //!
 //! Beer RR's raw reflections are carried the way the old PC renderer carries them: not as an NGX parameter
 //! but by making the title trace them at the size that is drawn, every ray unless `reflection_rays = game`
-//! ([`crate::engine::reflections`], gated by [`own_rays`]). The traced reflections then stand in the colour
-//! this dispatch evaluates, over the decoded guides as before. What is not carried: the specular
-//! hit-distance snapshot (its TemporalResolve pass, found there by program hash on its own D3D12 layer,
-//! which Hustler does not intercept) — the decode's hit fill and its output texture are here, the input is
-//! not bound, and `DLSSD.SpecularHitDistance` is passed null, the old renderer's own no-hit path; the
-//! smoothing-off word its reflection programs read (a shader-level change, not made here); and the fused
-//! colour sanitisation of the mask pass (the title's colour is evaluated as it stands).
+//! ([`crate::engine::reflections`], gated by [`own_rays`]), and by the word ([`super::rrhit::word`]) that
+//! leaves the title's own smoothing of them out while Ray Reconstruction takes the frames. The traced
+//! reflections then stand in the colour this dispatch evaluates, sanitised in the decode itself (the
+//! fused colour sanitisation of LarpSandwich Native's guide decode, which is bound as the colour here),
+//! over the decoded guides as before. What the reflections went through is bound where the recorder
+//! noted it ([`super::rrhit::find`]): the specular hit-distance snapshot of the title's TemporalResolve
+//! pass (`DLSSD.SpecularHitDistance`, or a mirror image's depth at the highest quality, turned into
+//! distances in the decode), the specular motion vectors of the reflected things
+//! (`GBuffer.SpecularMvec`), and the water and glass in front of the G-buffer surface, whose own rays'
+//! distances the decode takes for theirs. Where a frame lacks any of them (a menu, a cut, a snapshot
+//! unnoted) that parameter is null, the old renderer's own no-hit path, and Ray Reconstruction evaluates
+//! without it rather than falling back. Not carried, here as in LarpSandwich Native: the reflected
+//! thing's own motion through the trace's hit words (unbound there too), the skin's guide and the
+//! responsivity mask (both bound null there too, `DLSSD.ResponsivityMask` included — the bias mask
+//! of the dispatch's own masks is what is bound here, as [`super::rrmask`] combines it).
 //!
 //! Beer RR (`beer_rr = on`) composes DLSS + Ray Reconstruction + raw reflections on top of that at read time
 //! (`crate::settings`), and [`RrRawRoute`] carries its effective values here. In the old renderer none of raw
@@ -80,9 +88,18 @@ const PRESET_L: u32 = 12;
 /// `NVSDK_NGX_PerfQuality_Value_DLAA` and `_MaxQuality`.
 const DLAA: i32 = 5;
 const MAX_QUALITY: i32 = 2;
-/// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default`: NGX picks the model (as the old renderer passes it where
-/// no driver version is known to it).
-const RR_PRESET_DEFAULT: u32 = 0;
+/// `LARP_DLSS_RR_PRESET`, as a letter or its number; else the newest of ray reconstruction's models the
+/// driver runs: F from 580.00 on, E before it (LarpSandwich Native's `denoiser_preset`, whose driver
+/// number is [`super::card::nvidia_driver`]'s).
+fn denoiser_preset(said: Option<&str>, driver: u32) -> u32 {
+    let said = said.unwrap_or_default().trim().to_ascii_uppercase();
+    match (said.parse(), said.as_bytes()) {
+        (Ok(n), _) => n,
+        (_, [c @ b'A'..=b'O']) => u32::from(c - b'A') + 1,
+        _ if driver >= 580_00 => 6,
+        _ => 5,
+    }
+}
 
 /// The six Ray Reconstruction render-preset hints at `preset`, as the old renderer sets them.
 fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
@@ -234,6 +251,12 @@ pub(crate) struct Inputs {
     /// The dispatch's colour texture itself, for the mask combiner's
     /// firefly term.
     pub(crate) color_tex: Option<Arc<Tex>>,
+    /// What a fresh frame left of its reflections for the guide decode
+    /// ([`super::rrhit::find`], resolved in [`super::hooks`]): the hit
+    /// snapshot, the motion vectors, the water and glass layers. `None`
+    /// where Ray Reconstruction is not wanted or nothing was noted; every
+    /// piece of it is optional at the evaluation either way.
+    pub(crate) extras: Option<super::rrhit::Found>,
 }
 
 /// One dispatch's depth and motion vectors, kept for the present that
@@ -1228,6 +1251,16 @@ impl RrFail {
     }
 }
 
+/// What a Ray Reconstruction decode wrote that the evaluation binds: the
+/// combined mask, the hit distance (where a snapshot was bound in the
+/// decode) and the specular motion vectors (where they were made). The
+/// decoded guides and the sanitised colour are always bound.
+struct RrDone {
+    mask: bool,
+    hit: bool,
+    spec_mv: bool,
+}
+
 /// What a Ray Reconstruction dispatch needs beyond the common pictures:
 /// the decoded guides' textures and, where the combiner is made and a mask
 /// input is there, its output.
@@ -1298,6 +1331,11 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
         for tex in &guides.targets {
             srv_turn_once(tex.viewed(false, 0).as_raw(), &mut rr_turns);
         }
+        if let Some(extras) = &input.extras {
+            for tex in extras.textures() {
+                srv_turn_once(tex.viewed(false, 0).as_raw(), &mut rr_turns);
+            }
+        }
         if let Some(reactive) = &input.reactive {
             srv_turn_once(reactive.viewed(false, 0).as_raw(), &mut rr_turns);
         }
@@ -1309,6 +1347,8 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
             stuff.decoded.normal_roughness.as_raw(),
             stuff.decoded.specular.as_raw(),
             stuff.decoded.hit_distance.as_raw(),
+            stuff.decoded.specular_mv.as_raw(),
+            stuff.decoded.colour.as_raw(),
         ] {
             rr_turns.push(uav_turn(resource, true));
         }
@@ -1322,21 +1362,32 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
     let mut evaluated_rr = false;
     let done = match (&stuff, guides) {
         (Some(stuff), Some(guides)) => match rr_dispatches(list, input, guides, stuff) {
-            Ok(mask_bound) => {
-                // The decoded guides (and the mask) go from unordered access
-                // to shader resource for the evaluation.
+            Ok(bound) => {
+                // The decoded guides go from unordered access to shader
+                // resource for the evaluation: the three guides and the
+                // sanitised colour always, the hit distance and specular
+                // motion where the decode had them, and the mask where one
+                // was combined. What was not written stays in unordered
+                // access and goes home by the turns' flipping below.
                 for resource in [
                     stuff.decoded.albedo.as_raw(),
                     stuff.decoded.normal_roughness.as_raw(),
                     stuff.decoded.specular.as_raw(),
+                    stuff.decoded.colour.as_raw(),
                 ] {
                     second.push(turn_uav_to_srv(resource));
                 }
-                if mask_bound && let Some(mask) = &stuff.mask {
+                if bound.hit {
+                    second.push(turn_uav_to_srv(stuff.decoded.hit_distance.as_raw()));
+                }
+                if bound.spec_mv {
+                    second.push(turn_uav_to_srv(stuff.decoded.specular_mv.as_raw()));
+                }
+                if bound.mask && let Some(mask) = &stuff.mask {
                     second.push(turn_uav_to_srv(mask.resource.as_raw()));
                 }
                 turn(list, &second);
-                match evaluate_rr(list, ngx, input, route, guides, stuff, mask_bound) {
+                match evaluate_rr(list, ngx, input, route, guides, stuff, bound) {
                     Ok(()) => {
                         evaluated_rr = true;
                         Ok(())
@@ -1367,6 +1418,8 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
     // shader resource) comes home the way it went out.)
     let back: Vec<Turn> = second.iter().rev().chain(rr_turns.iter().rev()).chain(changes.iter().rev()).map(flip).collect();
     turn(list, &back);
+    // (The word the reflection programs read goes by whether this dispatch was Ray Reconstruction's.)
+    super::rrhit::took(evaluated_rr);
     if evaluated_rr {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1392,15 +1445,15 @@ fn turn_uav_to_srv(resource: *mut c_void) -> Turn {
 
 /// Records the guide decode and, where bound, the mask combine on `list`
 /// (its inputs in shader resource and its outputs in unordered access by
-/// [`run`]'s first turns). `Ok(mask_bound)`: whether the mask output was
-/// written and is to be bound. A mask that cannot be recorded (said once)
+/// [`run`]'s first turns). `Ok(RrDone)`: what was written and is to be
+/// bound at the evaluation. A mask that cannot be recorded (said once)
 /// leaves the parameter null; a decode that cannot is an [`RrFail`].
 fn rr_dispatches(
     list: &ID3D12GraphicsCommandList7,
     input: &Inputs,
     guides: &Guides,
     stuff: &RrStuff,
-) -> Result<bool, RrFail> {
+) -> Result<RrDone, RrFail> {
     let Some(card) = super::card::get() else {
         return Err(RrFail::Transient("DLSS Ray Reconstruction: there is no device yet".into()));
     };
@@ -1417,12 +1470,47 @@ fn rr_dispatches(
         _ => None,
     };
     let camera = input.camera.as_ref().expect("checked by rr_ready");
+    // (What a fresh frame left of its reflections, as the decode views it; nothing where there is none.)
+    fn read_input<'a>(r: &'a super::rrhit::Read) -> super::rrdecode::Input<'a> {
+        super::rrdecode::Input { resource: r.tex.viewed(false, 0), format: r.format }
+    }
+    let extra = match &input.extras {
+        Some(found) => super::rrdecode::Extra {
+            hit: found.hit.as_ref().map(read_input),
+            hit_size: found.hit_size,
+            mirror: found.mirror,
+            vectors: found.vectors.as_ref().map(read_input),
+            water: found.water.as_ref().map(|(a, b, c)| (read_input(a), read_input(b), read_input(c))),
+            water_rays: found.water_rays.as_ref().map(read_input),
+            glass: found.glass.as_ref().map(|(a, b)| (read_input(a), read_input(b))),
+            glass_rays: found.glass_rays.as_ref().map(read_input),
+            bias: found.bias,
+        },
+        None => super::rrdecode::Extra { hit: None, hit_size: [0; 2], mirror: false, vectors: None, water: None, water_rays: None, glass: None, glass_rays: None, bias: 0.0 },
+    };
+    let hit_bound = extra.hit.is_some();
+    let colour_tex = input.color_tex.as_ref().expect("hooks resolves the dispatch's colour");
+    let colour_format = colour_tex.view(None, false).map(|(words, _)| words[0]).filter(|&f| f != 0).unwrap_or(colour_tex.format);
+    let colour = super::rrdecode::Input { resource: colour_tex.viewed(false, 0), format: colour_format };
+    // (The specular motion vectors, where this frame's motion is at the drawn size and there is a
+    // frame before this one: [`super::rrhit::spec_mv_words`] keeps this dispatch's camera either way.)
+    let spec_mv = super::rrhit::spec_mv_words(
+        camera,
+        input.reset,
+        input.flags & FFX_DISPLAY_RESOLUTION_MV == 0,
+        extra.vectors.is_some(),
+        input.planes,
+        input.mv_scale,
+    );
     super::rrdecode::record(
         list,
         device,
         [guide_input(0), guide_input(1), guide_input(2)],
         &stuff.decoded,
         depth,
+        extra,
+        colour,
+        spec_mv,
         input.planes,
         input.flags & FFX_DEPTH_INVERTED != 0,
         camera,
@@ -1460,7 +1548,7 @@ fn rr_dispatches(
         }
         None => false,
     };
-    Ok(mask_bound)
+    Ok(RrDone { mask: mask_bound, hit: hit_bound, spec_mv: spec_mv.is_some() })
 }
 
 /// The index in `made` of the feature for these sizes and kind, made on
@@ -1509,9 +1597,10 @@ fn feature_at(
     Ok(made.len() - 1)
 }
 
-/// The parameters every evaluation of either feature takes of this dispatch.
-fn bind_common(map: &Map, input: &Inputs, exposure: *mut c_void, reset: bool) {
-    map.set_resource(c"Color", input.color);
+/// The parameters every evaluation of either feature takes of this dispatch. `colour` is the dispatch's
+/// own colour for Super Resolution, the decode's sanitised colour for Ray Reconstruction.
+fn bind_common(map: &Map, input: &Inputs, colour: *mut c_void, exposure: *mut c_void, reset: bool) {
+    map.set_resource(c"Color", colour);
     map.set_resource(c"Output", input.output);
     map.set_resource(c"Depth", input.depth);
     map.set_resource(c"MotionVectors", input.vectors);
@@ -1541,7 +1630,7 @@ fn evaluate_sr(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs
     let feature = &mut made[at];
     let reset = input.reset || !feature.evaluated;
     let map = Map { params: feature.params as *mut ngx::Params, layout: ngx.layout };
-    bind_common(&map, input, if input.bind_exposure { input.exposure } else { std::ptr::null_mut() }, reset);
+    bind_common(&map, input, input.color, if input.bind_exposure { input.exposure } else { std::ptr::null_mut() }, reset);
     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", std::ptr::null_mut());
     // SAFETY: an open list of ours, a live feature and its map, under NGX's lock.
     let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
@@ -1556,15 +1645,18 @@ fn evaluate_sr(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs
 /// dispatched by [`rr_dispatches`], its pictures in shader resource by
 /// [`run`]'s turns): the feature for these sizes made if it is not there
 /// yet, every parameter of this dispatch set — the decoded guides, the
-/// camera, the mask where one was combined — and evaluated. The exposure
-/// contract is the old renderer's for Ray Reconstruction: bound where the
-/// title gave one, never auto-exposure by itself ([`resolve_exposure`]'s
-/// `rr` arm, here inline: the feature's flags carry no auto-exposure).
-/// `DLSSD.SpecularHitDistance` is null: no hit snapshot is bound (see the
-/// module's). Where Beer RR's raw route is on, the title has traced its
-/// reflections at the size that is drawn (`engine::reflections`, asked for
-/// at the dispatch), so they stand in `input`'s colour; the route is said
-/// once and evaluation proceeds on the decoded guides over that colour.
+/// camera, the mask where one was combined, the hit distance and specular
+/// motion vectors where the decode had them, and the sanitised colour —
+/// and evaluated. The exposure contract is the old renderer's for Ray
+/// Reconstruction: bound where the title gave one, never auto-exposure by
+/// itself ([`resolve_exposure`]'s `rr` arm, here inline: the feature's
+/// flags carry no auto-exposure). `DLSSD.SpecularHitDistance` and
+/// `GBuffer.SpecularMvec` are null where a fresh frame left no snapshot
+/// or no frame before this one (see the module's). Where Beer RR's raw
+/// route is on, the title has traced its reflections at the size that is
+/// drawn (`engine::reflections`, asked for at the dispatch), so they stand
+/// in the sanitised colour; the route is said once and evaluation proceeds
+/// on the decoded guides over it.
 fn evaluate_rr(
     list: &ID3D12GraphicsCommandList7,
     ngx: &ngx::Ngx,
@@ -1572,7 +1664,7 @@ fn evaluate_rr(
     route: RrRawRoute,
     _guides: &Guides,
     stuff: &RrStuff,
-    mask_bound: bool,
+    bound: RrDone,
 ) -> Result<(), RrFail> {
     if route.raw_reflections {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -1580,7 +1672,7 @@ fn evaluate_rr(
             tracing::info!(
                 beer_rr = route.beer_rr,
                 "DLSS Ray Reconstruction: Beer RR raw reflections on: the title traces its reflections at the size that is drawn \
-                 (every ray unless reflection_rays = game); evaluating on the decoded guides over that colour, with no specular hit distance"
+                 (every ray unless reflection_rays = game); evaluating on the decoded guides over the sanitised colour"
             );
         }
     }
@@ -1597,18 +1689,28 @@ fn evaluate_rr(
     *feature.camera = *camera;
     let reset = input.reset || !feature.evaluated;
     let map = Map { params: feature.params as *mut ngx::Params, layout: ngx.layout };
-    bind_common(&map, input, input.exposure, reset);
-    let mask_ptr = if mask_bound {
+    bind_common(&map, input, stuff.decoded.colour.as_raw(), input.exposure, reset);
+    let mask_ptr = if bound.mask {
         stuff.mask.as_ref().map_or(std::ptr::null_mut(), |m| m.resource.as_raw())
     } else {
         std::ptr::null_mut()
     };
     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_ptr);
+    // (Both null here as in LarpSandwich Native's evaluation: no skin guide, and the combined bias
+    // mask above is the mask Ray Reconstruction is given, not a responsivity one.)
+    map.set_resource(c"DLSSD.ScreenSpaceSubsurfaceScatteringGuide", std::ptr::null_mut());
     map.set_resource(c"DLSSD.ResponsivityMask", std::ptr::null_mut());
     map.set_resource(c"DLSS.Input.DiffuseAlbedo", stuff.decoded.albedo.as_raw());
     map.set_resource(c"DLSS.Input.SpecularAlbedo", stuff.decoded.specular.as_raw());
     map.set_resource(c"GBuffer.Normals", stuff.decoded.normal_roughness.as_raw());
-    map.set_resource(c"DLSSD.SpecularHitDistance", std::ptr::null_mut());
+    map.set_resource(
+        c"DLSSD.SpecularHitDistance",
+        if bound.hit { stuff.decoded.hit_distance.as_raw() } else { std::ptr::null_mut() },
+    );
+    map.set_resource(
+        c"GBuffer.SpecularMvec",
+        if bound.spec_mv { stuff.decoded.specular_mv.as_raw() } else { std::ptr::null_mut() },
+    );
     // SAFETY: the feature's camera box lives in `made`, held for this call;
     // NGX reads the matrices at the evaluation under its lock.
     map.set_pointer(c"WorldToViewMatrix", feature.camera[0].as_ptr().cast());
@@ -1666,7 +1768,8 @@ fn create(
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_u32(c"DLSS.Roughness.Mode", 1);
         map.set_u32(c"DLSS.Use.HW.Depth", 1);
-        for (hint, preset) in rr_preset_hints(RR_PRESET_DEFAULT) {
+        let preset = denoiser_preset(std::env::var("LARP_DLSS_RR_PRESET").ok().as_deref(), super::card::nvidia_driver());
+        for (hint, preset) in rr_preset_hints(preset) {
             map.set_u32(hint, preset);
         }
     } else {
@@ -1824,15 +1927,16 @@ mod tests {
         assert!(beer.beer_rr && beer.raw_reflections && !beer.rt_blend && beer.rt_ultra);
         let plain = RrRawRoute::from_effective(false, false, true, false);
         assert!(!plain.beer_rr && !plain.raw_reflections && plain.rt_blend && !plain.rt_ultra);
-        // (No NGX parameter beyond the old renderer's Ray Reconstruction set: hints stay the NGX default model.)
-        assert!(rr_preset_hints(RR_PRESET_DEFAULT).iter().all(|&(_, preset)| preset == RR_PRESET_DEFAULT));
+        // (No NGX parameter beyond the old renderer's Ray Reconstruction set: the hints are the one model.)
+        assert!(rr_preset_hints(6).iter().all(|&(_, preset)| preset == 6));
     }
 
     #[test]
-    fn ray_reconstruction_hints_default_to_the_ngxs_own_model() {
-        let hints = rr_preset_hints(RR_PRESET_DEFAULT);
+    fn ray_reconstruction_takes_the_newest_model_the_driver_runs() {
+        assert_eq!([(None, 621_47), (None, 580_00), (None, 576_80), (Some("d"), 621_47), (Some("0"), 621_47)].map(|(said, driver)| denoiser_preset(said, driver)), [6, 6, 5, 4, 0]);
+        let hints = rr_preset_hints(denoiser_preset(None, 621_47));
         assert_eq!(hints.len(), 6);
-        assert!(hints.iter().all(|&(_, preset)| preset == RR_PRESET_DEFAULT));
+        assert!(hints.iter().all(|&(_, preset)| preset == 6));
         assert_eq!(hints[0].0.to_str().unwrap(), "RayReconstruction.Hint.Render.Preset.DLAA");
         assert_eq!(hints[5].0.to_str().unwrap(), "RayReconstruction.Hint.Render.Preset.UltraPerformance");
     }

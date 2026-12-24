@@ -365,6 +365,9 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     let rr_on = super::dlss::rr_wanted() && !super::dlss::rr_broken();
     let guides = rr_on.then(|| super::dlss::guides_for(ask.render, ask.vectors, ask.depth).ok()).flatten();
     let camera = rr_on.then(|| title_camera(ask)).flatten();
+    // (What the reflections left this frame, noted at their passes: the hit snapshot, the water and
+    // glass. Absent pieces are left unbound in the decode, never a reason to fail this dispatch.)
+    let extras = rr_on.then(|| super::rrhit::find(ask.render, &vectors, super::frames::now()));
     let mask_tex = |object: usize| (object != 0).then(|| renderer.texture(object, true)).flatten();
     let (reactive, transparency) = (mask_tex(ask.reactive), mask_tex(ask.transparency));
     let depth_format = depth.view(None, false).map_or(0, |(words, _)| words[0]);
@@ -394,11 +397,15 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         depth_format,
         depth_tex: Some(depth.clone()),
         color_tex: Some(color.clone()),
+        extras,
     };
     let mut textures = vec![color, depth.clone(), vectors.clone(), output];
     textures.extend(exposure);
     if let Some(g) = &input.guides {
         textures.extend(g.targets.iter().cloned());
+    }
+    if let Some(extras) = &input.extras {
+        textures.extend(extras.textures());
     }
     textures.extend(reactive);
     textures.extend(transparency);
