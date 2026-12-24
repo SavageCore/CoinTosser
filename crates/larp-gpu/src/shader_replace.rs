@@ -1304,6 +1304,17 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
     Ok(((hash, stage), file))
 }
 
+/// The registers of the root space that the program in container `code` reads (`t`) or writes (`u`).
+/// (Ported from LarpSandwich_Native's `larp-gpu`; `pack_piece` keeps only the roots a replacement uses.)
+pub fn bound(code: &[u8], class: char) -> Result<Vec<u32>, String> {
+    let c = Container::parse(code).map_err(|e| e.to_string())?;
+    let kinds = match class {
+        't' => 3..=5,
+        _ => 6..=9,
+    };
+    Ok(bindings(&c)?.iter().filter(|b| b.space == ROOT_CBV_SPACE && kinds.contains(&b.kind)).flat_map(|b| b.lower..=b.upper).collect())
+}
+
 /// The resources a container binds by register (`PSV0`: the runtime
 /// info's size and the info, the resource count, the record size, the
 /// records, each starting type, space, lower and upper register, from

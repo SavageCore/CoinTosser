@@ -197,6 +197,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cc",
+ "larp-formats",
+ "larp-pipeline",
+ "larp-shader",
+ "larp-tracy",
+ "smallvec",
+ "tracing",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
 name = "larp-loader"
 version = "0.1.0"
 dependencies = [
@@ -224,6 +242,17 @@ version = "0.1.0"
 dependencies = [
  "object",
  "thiserror",
+]
+
+[[package]]
+name = "larp-pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "larp-core",
+ "larp-tracy",
+ "tracing",
 ]
 
 [[package]]
@@ -342,6 +371,7 @@ dependencies = [
  "blake3",
  "hustler-pc",
  "larp-game",
+ "larp-gpu",
  "larp-shader",
  "memchr",
  "windows",

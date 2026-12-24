@@ -89,7 +89,13 @@
 //!    (a root-indexed view, a table entry read at a computed place) are left
 //!    out and counted under `failed`; a pipeline that wants one then does not
 //!    draw. In this game those are a few dozen compute programs around ray
-//!    tracing and structure building.
+//!    tracing and structure building -- except where a program written by
+//!    hand stands in for one, in `shaders/replace` here as in
+//!    LarpSandwich_Native's pack tool (`tools/pack` there, whose
+//!    `larp_gpu::pack_piece` this tool follows): those are compiled with
+//!    dxc at pack-build time, never at game run time, and taken over the
+//!    translation where the program traces rays or does not translate at
+//!    all (`shader_replace` in `crates/larp-gpu`).
 //! 5. Writes `render.pack` sorted by key, then reopens it with the renderer's
 //!    own `Pack` and asks for every usual program, so the printed counts are
 //!    of programs the renderer can actually read.
@@ -135,14 +141,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hustler_pc::render::bindings::Bindings;
 use hustler_pc::render::desc::Stage as PackStage;
 use hustler_pc::render::joined;
 use hustler_pc::render::pack::Pack;
 use larp_game::sgd5;
-use larp_shader::emit::sites::USER_RTAS;
+use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, SLOT_RT_COUNTS, USER_RTAS};
 use larp_shader::emit::{self, HostShader};
 use larp_shader::{Container, FourCC, HwStage, RootType};
 
@@ -642,8 +648,22 @@ fn hustler_host(mut host: HostShader) -> HostShader {
 }
 
 /// One finished program of a translation, if the renderer's binding reader
-/// takes its binding data as a program of `pack_stage`.
-fn finished(hash: u64, pack_stage: u8, mut host: HostShader) -> Result<EntryOut, String> {
+/// takes its binding data as a program of `pack_stage`. `ours`: a program
+/// written by hand stands in place of the translation's code, and keeps only
+/// the roots that code binds (`shader_replace::bound`, as `pack_piece`'s
+/// finishing does in LarpSandwich_Native's `larp-gpu`).
+fn finished(hash: u64, pack_stage: u8, mut host: HostShader, ours: bool) -> Result<EntryOut, String> {
+    if ours {
+        let (read, written) = (
+            larp_gpu::shader_replace::bound(&host.dxil, 't')?,
+            larp_gpu::shader_replace::bound(&host.dxil, 'u')?,
+        );
+        host.root_srvs.retain(|&t| read.contains(&u32::from(t)));
+        host.root_uavs.retain(|&u| written.contains(&u32::from(u)));
+    }
+    if host.root_uavs.contains(&SLOT_RT_COUNTS) {
+        return Err("it counts its rays, for which there is no buffer".into());
+    }
     host = hustler_host(host);
     let mark = fingerprint(&host);
     let bindings = encode_bindings(&host);
@@ -662,6 +682,217 @@ fn finished(hash: u64, pack_stage: u8, mut host: HostShader) -> Result<EntryOut,
         bindings,
         code: std::mem::take(&mut host.dxil),
     })
+}
+
+/// Whether the hand-written replacements were opened (`prepare_replacements`):
+/// the translation of a program with one is then not taken where the
+/// replacement is, as `larp_gpu::pack_piece::usual` takes it in
+/// LarpSandwich_Native's pack tool.
+static REPLACEMENTS: AtomicBool = AtomicBool::new(false);
+
+/// dxc's target profile of a replacement named `<16 hex>.<stage>`.
+fn replacement_profile(name: &str) -> Option<&'static str> {
+    let (_, stage) = name.split_once('.')?;
+    Some(match stage {
+        "compute" => "cs_6_6",
+        "pixel" => "ps_6_6",
+        "vertex" => "vs_6_6",
+        "mesh" => "ms_6_6",
+        _ => return None,
+    })
+}
+
+/// The newest modification time of an include (`*.hlsli`, `*.h`) under `dir`.
+fn newest_include(dir: &Path, newest: &mut Option<std::time::SystemTime>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            newest_include(&path, newest);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("hlsli" | "h")) {
+            if let Ok(made) = path.metadata().and_then(|m| m.modified()) {
+                *newest = (*newest).max(Some(made));
+            }
+        }
+    }
+}
+
+/// The compiler `apps/larp`'s build script uses for the replacements: the
+/// `DXC` env var's, else the newest Windows Kits dxc, else `dxc` on the path.
+fn dxc_path() -> PathBuf {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    #[cfg(windows)]
+    {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("x64").join("dxc.exe"))
+            .filter(|exe| exe.is_file())
+            .collect();
+        found.sort();
+        if let Some(newest) = found.pop() {
+            return newest;
+        }
+    }
+    "dxc".into()
+}
+
+/// Whether `dir` holds replacement sources (`<16 hex>.<stage>.hlsl`).
+fn has_replacement_sources(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let path = e.path();
+            path.extension().is_some_and(|x| x == "hlsl")
+                && path.file_stem().is_some_and(|s| replacement_profile(&s.to_string_lossy()).is_some())
+        })
+    })
+}
+
+/// Whether `dir` can be created and written to (the compiled replacements' home).
+fn writable_dir(dir: &Path) -> bool {
+    std::fs::create_dir_all(dir).is_ok() && {
+        let probe = dir.join(".pack-builder-probe");
+        std::fs::write(&probe, b"").is_ok() && std::fs::remove_file(&probe).is_ok()
+    }
+}
+
+/// Compiles the replacement sources in `sources` into `out` beside their
+/// declarations, what is stale only, with dxc as `apps/larp`'s build script
+/// compiles them (`-O3`, validated, reflection stripped): at pack-build
+/// time, so the game itself never compiles anything. Returns a line for the
+/// log; a source that fails to compile is left out with its reason.
+fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<String, String> {
+    let mut include = None;
+    if let Some(shaders) = sources.parent() {
+        newest_include(shaders, &mut include);
+    }
+    let modified = |path: &Path| path.metadata().and_then(|m| m.modified()).ok();
+    let mut stale: Vec<(PathBuf, PathBuf, &'static str)> = Vec::new();
+    let (mut made, mut total) = (0usize, 0usize);
+    for entry in std::fs::read_dir(sources).map_err(|e| format!("{}: {e}", sources.display()))?.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if path.extension().is_none_or(|x| x != "hlsl") {
+            continue;
+        }
+        let Some(profile) = replacement_profile(name) else { continue };
+        total += 1;
+        let to = out.join(format!("{name}.dxil"));
+        let fresh = modified(&to).is_some_and(|made| Some(made) >= modified(&path) && Some(made) >= include);
+        if !fresh {
+            stale.push((path, to, profile));
+        } else {
+            made += 1;
+        }
+    }
+    let compiler = dxc_path();
+    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let queue: Mutex<std::collections::VecDeque<(PathBuf, PathBuf, &'static str)>> =
+        Mutex::new(stale.into_iter().collect());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(4).max(1) {
+            scope.spawn(|| loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                let Some((from, to, profile)) = next else { break };
+                let part = to.with_extension("dxil.part");
+                let run = std::process::Command::new(&compiler)
+                    .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+                    .arg(&from)
+                    .arg("-Fo")
+                    .arg(&part)
+                    .output();
+                let why = match run {
+                    Ok(run) if run.status.success() => std::fs::rename(&part, &to).err().map(|e| e.to_string()),
+                    Ok(run) => Some(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr))),
+                    Err(e) => Some(format!("dxc ({}) did not start: {e}; name the compiler in DXC", compiler.display())),
+                };
+                if let Some(why) = why {
+                    failures.lock().unwrap_or_else(|e| e.into_inner()).push(why);
+                }
+            });
+        }
+    });
+    let failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
+    if failures.len() == total {
+        return Err(failures.join("\n"));
+    }
+    made += total - failures.len() - made;
+    for entry in std::fs::read_dir(sources).map_err(|e| format!("{}: {e}", sources.display()))?.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|x| ["views", "interface", "cbvs", "srvs", "tsrvs", "tuavs", "like"].contains(&x.to_str().unwrap_or_default())) {
+            let to = out.join(path.file_name().expect("a file name"));
+            if std::fs::copy(&path, &to).is_err() {
+                return Err(format!("{}: could not copy the declaration beside the replacement", to.display()));
+            }
+        }
+    }
+    let mut line = format!("compiled {made} of {total} hand-written replacements in {}", out.display());
+    if !failures.is_empty() {
+        line.push_str(&format!("; {} refused:\n{}", failures.len(), failures.join("\n")));
+    }
+    Ok(line)
+}
+
+/// Finds the hand-written replacements, compiles them where only their
+/// sources are there, and opens the folder (`larp_gpu::shader_replace`),
+/// as LarpSandwich_Native's pack tool opens its folder at its start. The
+/// sources are the folder `$LARP_SHADER_REPLACE` names when it holds `.hlsl`
+/// files, else this tree's `shaders/replace` (two folders above the built
+/// tool, or under the working folder). A line for the log; no folder at all
+/// leaves the tool translating as it did, with the programs only a
+/// replacement can make counted under `failed` as before.
+fn prepare_replacements(jobs: usize) -> String {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let env_dir = std::env::var_os("LARP_SHADER_REPLACE").map(PathBuf::from);
+    let sources = match &env_dir {
+        Some(dir) if has_replacement_sources(dir) => Some(dir.clone()),
+        Some(_) => None,
+        None => {
+            let repo = exe_dir.join("../../shaders/replace");
+            let here = PathBuf::from("shaders/replace");
+            [repo, here].into_iter().find(|d| has_replacement_sources(d))
+        }
+    };
+    if let Some(sources) = &sources {
+        let beside = exe_dir.join("shader-replace");
+        let out = if writable_dir(&beside) {
+            beside.clone()
+        } else {
+            std::env::temp_dir().join("larp-pack-shader-replace")
+        };
+        if out != beside {
+            // SAFETY: before any worker thread runs, and the value is read at once by
+            // `shader_replace::open` below (which then keeps the folder it read).
+            unsafe { std::env::set_var("LARP_SHADER_REPLACE", &out) };
+        }
+        match compile_replacements(sources, &out, jobs) {
+            Ok(line) => {
+                return match larp_gpu::shader_replace::open() {
+                    Ok(()) => {
+                        REPLACEMENTS.store(true, Ordering::Relaxed);
+                        format!("{line}; opened")
+                    }
+                    Err(why) => format!("{line}; none opened ({why})"),
+                };
+            }
+            Err(why) => return format!("refused: {why}"),
+        }
+    }
+    match larp_gpu::shader_replace::open() {
+        Ok(()) => {
+            REPLACEMENTS.store(true, Ordering::Relaxed);
+            "opened: hand-written programs over translations, where one is written".into()
+        }
+        Err(why) => format!(
+            "replacements none opened ({why}); programs only a replacement can make will be left out"
+        ),
+    }
 }
 
 struct Done {
@@ -683,13 +914,25 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         };
     };
     let stage_byte = pack_stage(stage);
-    let run = |quad_form: bool| -> Result<HostShader, String> {
+    // (The wrapper `pack_piece`'s `plain` uses in LarpSandwich_Native's `larp-gpu`, with the
+    // postfx strips at their default; `unpromoted` is its hand-written programs' translation,
+    // with nothing taken out of the tables.)
+    let run = |quad_form: bool, unpromoted: bool| -> Result<HostShader, String> {
         emit::with_direct_tables(false, || {
-            if quad_form {
-                emit::translate_quad_masked(&f.bytes)
-            } else {
-                emit::translate(&f.bytes)
-            }
+            emit::with_postfx_strips(emit::Strips::default(), || {
+                let make = || {
+                    if quad_form {
+                        emit::translate_quad_masked(&f.bytes)
+                    } else {
+                        emit::translate(&f.bytes)
+                    }
+                };
+                if unpromoted {
+                    emit::with_promote_cbvs_disabled(make)
+                } else {
+                    make()
+                }
+            })
         })
         .map_err(|e| e.to_string())
     };
@@ -699,41 +942,102 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         let text = format!("{b:?}").replace(", direct_tables: false", "");
         blake3::hash(text.as_bytes()).to_hex()[..32].to_owned()
     };
-    match run(false) {
-        Ok(host) => {
-            if only {
-                let rtas = host
-                    .user_data
-                    .iter()
-                    .filter(|u| matches!(u.root, RootType::Other(c) if (USER_RTAS..USER_RTAS + 4).contains(&c)))
-                    .count();
-                info = Some(format!(
-                    "{:016x} {:?} dxil={} dxil_b3={} fp_plain={} fp={} rtas={} indexed={} every_slot={} \
-                     root_uavs={:?} root_srvs={:?}",
-                    f.hash,
-                    stage,
-                    host.dxil.len(),
-                    &blake3::hash(&host.dxil).to_hex()[..16],
-                    plain_fp(&host),
-                    fingerprint(&hustler_host(host.clone()))
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>(),
-                    rtas,
-                    host.root_indexed_views.len(),
-                    host.slot_views
-                        .iter()
-                        .filter(|&&(_, e)| e == u32::MAX)
-                        .count(),
-                    host.root_uavs,
-                    host.root_srvs,
-                ));
+    // A program written by hand stands in place of the translation's code where
+    // `pack_piece::usual` (LarpSandwich_Native's `larp-gpu`) takes it: where the
+    // program traces rays, or does not translate at all. The interface a
+    // replacement binds is the unpromoted translation's, or the one its
+    // `.interface` file makes from the console layout.
+    let hex = format!("{:016x}", f.hash);
+    let ready = REPLACEMENTS.load(Ordering::Relaxed);
+    let written = ready
+        && ["vertex", "pixel", "compute", "mesh"]
+            .iter()
+            .any(|s| larp_gpu::shader_replace::has(&hex, s));
+    let made = match run(false, false) {
+        Ok(host) => Some((host, None)),
+        Err(why) => {
+            let by_hand = ready.then(|| {
+                let container = Container::parse(&f.bytes).ok()?;
+                let part = container.part(FourCC::DXIL)?;
+                larp_shader::native_programs(part.data).ok()?.into_iter().find_map(|n| {
+                    let stage_name = larp_gpu::shader_replace::stage_name(n.stage)?;
+                    larp_gpu::shader_replace::without_translation(&hex, stage_name, &n)
+                })
+            }).flatten();
+            match by_hand {
+                Some(host) => Some((host, Some(why))),
+                None => {
+                    failures.push(format!("{:016x} {:?}: {why}", f.hash, stage));
+                    None
+                }
             }
-            match finished(f.hash, stage_byte, host.clone()) {
+        }
+    };
+    if let Some((host, untranslated)) = made {
+        let mut by_hand = host.clone();
+        let mut refused: Option<String> = None;
+        if written && untranslated.is_none() {
+            match run(false, true) {
+                Ok(unpromoted) => by_hand = unpromoted,
+                Err(why) => refused = Some(why),
+            }
+        }
+        let mut ours = refused.is_none()
+            && larp_gpu::shader_replace::stage_name(by_hand.stage)
+                .is_some_and(|s| larp_gpu::shader_replace::apply(&hex, s, &mut by_hand).is_some());
+        // (Only those that trace rays, and those there is no translation of, as in `pack_piece`.)
+        ours = ours
+            && (untranslated.is_some()
+                || (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).any(|t| by_hand.root_srvs.contains(&t)));
+        let host = if ours {
+            by_hand
+        } else if let Some(why) = &refused {
+            failures.push(format!("{:016x} {:?}: {why}", f.hash, stage));
+            host
+        } else if let Some(why) = &untranslated {
+            failures.push(format!("{:016x} {:?}: {why}", f.hash, stage));
+            host
+        } else {
+            host
+        };
+        let usable = ours || (refused.is_none() && untranslated.is_none());
+        if only {
+            let rtas = host
+                .user_data
+                .iter()
+                .filter(|u| matches!(u.root, RootType::Other(c) if (USER_RTAS..USER_RTAS + 4).contains(&c)))
+                .count();
+            info = Some(format!(
+                "{:016x} {:?} dxil={} dxil_b3={} fp_plain={} fp={} rtas={} indexed={} every_slot={} \
+                 root_uavs={:?} root_srvs={:?}",
+                f.hash,
+                stage,
+                host.dxil.len(),
+                &blake3::hash(&host.dxil).to_hex()[..16],
+                plain_fp(&host),
+                fingerprint(&hustler_host(host.clone()))
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                rtas,
+                host.root_indexed_views.len(),
+                host.slot_views
+                    .iter()
+                    .filter(|&&(_, e)| e == u32::MAX)
+                    .count(),
+                host.root_uavs,
+                host.root_srvs,
+            ));
+        }
+        if usable {
+            match finished(f.hash, stage_byte, host, ours) {
                 Ok(e) => {
                     if only {
                         if let Some(text) = &mut info {
-                            text.push_str(&format!(" bind=ok"));
+                            text.push_str(" bind=ok");
+                            if ours {
+                                text.push_str(" replaced=1");
+                            }
                         }
                     }
                     entries.push(e);
@@ -747,13 +1051,11 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
                     }
                 }
             }
-            let _ = host;
         }
-        Err(why) => failures.push(format!("{:016x} {:?}: {why}", f.hash, stage)),
     }
     if stage == HwStage::Ps {
-        match run(true) {
-            Ok(host) => match finished(f.hash, STAGE_QUAD, host) {
+        match run(true, false) {
+            Ok(host) => match finished(f.hash, STAGE_QUAD, host, false) {
                 Ok(e) => entries.push(e),
                 Err(why) => failures.push(format!("{:016x} quad: {why}", f.hash)),
             },
@@ -1058,6 +1360,9 @@ fn run() -> Result<(), String> {
         .jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
         .max(1);
+    // The hand-written replacements: compiled here, at pack-build time, and
+    // opened before any worker translates (their folder is read once).
+    println!("replacements  {}", prepare_replacements(jobs));
     let only = !args.only_hash.is_empty();
     let found = &scan.found;
     let done: Mutex<Vec<Done>> = Mutex::new(Vec::new());
@@ -1516,7 +1821,7 @@ mod tests {
     fn a_written_pack_is_found_by_the_renderer() {
         let mut host = empty_host(HwStage::Ps);
         host.dxil = b"DXBCfake".to_vec();
-        let entry = finished(7, STAGE_PIXEL, host).unwrap();
+        let entry = finished(7, STAGE_PIXEL, host, false).unwrap();
         let dir = std::env::temp_dir().join(format!("pack-builder-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("render.pack");

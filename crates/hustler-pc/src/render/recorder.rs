@@ -24,6 +24,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
+use super::bindings::EVERY_ENTRY;
 use super::ends::Ends;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::Map;
@@ -1269,7 +1270,7 @@ impl Recorder {
                     }
                 }
                 // (What a program takes by its number alone, which hand-written ones do: whether it reads or writes there only it knows.)
-                for &(slot, entry) in &plan.slot_entries {
+                for &(slot, entry) in plan.slot_entries.iter().filter(|e| e.1 != EVERY_ENTRY) {
                     what.push_str(&format!(" n{slot}.{entry}={}", self.of_entry(n, &roots, slot, entry)));
                 }
                 if looked {
@@ -1323,7 +1324,7 @@ impl Recorder {
             let n = usize::from(pipe != Pipe::Graphics);
             let plan = made.plan.clone();
             let views = plan.stages.iter().flat_map(|s| &s.uavs).flat_map(|run| &run.views).map(|(_, v)| (v.slot, v.entry, "u"));
-            for (slot, entry, how) in views.chain(plan.slot_entries.iter().map(|&(slot, entry)| (slot, entry, "n"))) {
+            for (slot, entry, how) in views.chain(plan.slot_entries.iter().filter(|e| e.1 != EVERY_ENTRY).map(|&(slot, entry)| (slot, entry, "n"))) {
                 let says = self.of_entry(n, &roots, slot, entry);
                 let number = says.strip_prefix("tex").and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
                 all.extend(number.map(|id| (id, format!("{how}{slot}.{entry}"))));
@@ -1888,6 +1889,13 @@ impl Recorder {
         };
         let ((s0, s1), (h0, h1)) = (of_table(&plan.slot_entries), of_table(halves));
         let (numbers, halves) = (&plan.slot_entries[s0..s1], &halves[h0..h1]);
+        // (It is the largest number there is, so it stands last. From LarpSandwich_Native's
+        // recorder: a hand-written program names no entries, so every view of this table
+        // gets a word of its own below.)
+        let (every, numbers) = match numbers {
+            [some @ .., (_, EVERY_ENTRY)] => (true, some),
+            all => (false, all),
+        };
         if n == 1 {
             for &(_, e) in numbers {
                 // SAFETY: the caller's.
@@ -1896,11 +1904,12 @@ impl Recorder {
             }
         }
         let run = self.tables[n][i].run;
-        let special = if run != NONE {
-            !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
-        } else {
-            !halves.is_empty() || !numbers.is_empty()
-        };
+        let special = every
+            || if run != NONE {
+                !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
+            } else {
+                !halves.is_empty() || !numbers.is_empty()
+            };
         if run != NONE && !special {
             return Views::table(run, packed);
         }
@@ -1925,7 +1934,12 @@ impl Recorder {
                 let word = if halves.binary_search(&(title_slot, e)).is_ok() {
                     let twin = self.ring_slots(1);
                     if c.record != 0 && r.views.twin(twin, c.record) { r.views.slot_word(twin, packed) } else { r.views.slot_word(self.slot_of(n, i, e), packed) }
-                } else if numbers.binary_search(&(title_slot, e)).is_ok() {
+                } else if numbers.binary_search(&(title_slot, e)).is_ok() || (every && c.record != 0 && Views::constants_at(c.record).is_none()) {
+                    // (A program written by hand names no entries: what it is about to read has to be there all the same.)
+                    if every && n == 1 {
+                        let slot = self.slot_of(n, i, e);
+                        self.bring(slot);
+                    }
                     let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
                     if let Some((va, size)) = copy {
                         let slot = self.ring_slots(1);
