@@ -298,9 +298,17 @@ pub(crate) fn arm() {
     apply(wanted());
 }
 
+/// Re-gives the mode asked for, as [`apply`] gives it now: the frame
+/// generator changed, and with XeSS FG in it rests (see [`apply`]).
+pub(crate) fn rest() {
+    apply(wanted());
+}
+
 /// Gives `mode` to the driver, as far as what is there allows. Nothing here may fail the game:
 /// a driver without NVAPI, or one that refuses a call, leaves Reflex off.
 fn apply(mode: Mode) {
+    // (Intel's XeSS FG has a wait of its own through XeLL, and both would be in each other's way.)
+    let mode = if super::xess::generating() { Mode::Off } else { mode };
     if skodar_deferred() {
         return;
     }

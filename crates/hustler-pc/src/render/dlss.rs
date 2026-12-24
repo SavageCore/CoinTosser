@@ -275,6 +275,11 @@ pub(crate) struct Captured {
     pub(crate) reset: bool,
     /// The context's create flags (`FFX_DEPTH_INVERTED`, `FFX_MV_JITTERED`).
     pub(crate) flags: u32,
+    /// `[WorldToView, ViewToClip]`, left-handed row-vector matrices, from
+    /// the title's viewport record where the dispatch vouches for them
+    /// ([`Inputs::camera`]); none otherwise. For XeSS frame generation
+    /// ([`super::xess`]), whose constants are made with them.
+    pub(crate) camera: Option<[[[f32; 4]; 4]; 2]>,
 }
 
 impl Captured {
