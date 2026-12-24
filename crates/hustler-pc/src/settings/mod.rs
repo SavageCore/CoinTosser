@@ -249,11 +249,12 @@ fn tell(o: &Opt) {
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        Target::ReflectionRays => engine::reflections::ask(value),
         // (Beer RR composes at read time in `effective`; nothing's file value is rewritten for it.)
         Target::BeerRr if value == Some(1.0) => tracing::info!(
             "settings: beer_rr = on: effective upscaler = dlss, ray_reconstruction = on, rr_raw = on, rr_rt_blend = off, \
-             rt_ultra = on (kept if already on, crisp if off); Ray Reconstruction evaluates on the decoded guides \
-             (its raw-reflections trace chain is not ported), and Super Resolution is unchanged where Ray \
+             rt_ultra = on (kept if already on, crisp if off); reflections are traced at the size that is drawn \
+             (every ray unless reflection_rays = game), and Super Resolution is unchanged where Ray \
              Reconstruction is unavailable"
         ),
         _ => {}
@@ -339,9 +340,10 @@ fn idle(of: &Setting) -> bool {
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
     // (`ray_reconstruction` and Beer RR do something now: with DLSS wanted, the guide decode, the title's camera
     // and the masks are handed to NGX Ray Reconstruction at a dispatch, in `render::dlss`, falling back to Super
-    // Resolution where anything is missing (its raw-reflections trace chain and specular hit-distance snapshot
-    // are not ported; see `render::dlss` there). Beer RR's composite counts at read time in `effective`, which
-    // is what `render::dlss` asks for.)
+    // Resolution where anything is missing (its specular hit-distance snapshot is not ported; see `render::dlss`
+    // there). With raw reflections effectively on, the title's reflections are traced at the size that is drawn
+    // (`engine::reflections`, gated here by `reflection_rays`). Beer RR's composite counts at read time in
+    // `effective`, which is what `render::dlss` asks for.)
     // (`frame_generation`/`frame_generator` do something now: with
     // `frame_generator = skodar` Streamline's frame generation runs over
     // DLSS's depth and motion vectors, at the count `frame_generation`
@@ -886,6 +888,9 @@ mod tests {
         assert_eq!(eff(&all, Target::RrRaw), Some(1.0));
         assert_eq!(eff(&all, Target::RrRtBlend), Some(0.0));
         assert_eq!(eff(&all, Target::RtUltra), Some(1.0), "crisp where it was off");
+        // (Beer RR does not compose Reflection rays: the player's pick, or its default of full, stands.)
+        assert_eq!(eff(&all, Target::ReflectionRays), None);
+        assert_eq!(eff(&opts("beer_rr = on\nreflection_rays = game\n"), Target::ReflectionRays), Some(0.0));
         // (The player's own values underneath are untouched.)
         assert_eq!(opt(&mut all, "upscaler").value(), Some(2.0));
         assert_eq!(opt(&mut all, "ray_reconstruction").value(), Some(0.0));
@@ -919,7 +924,7 @@ mod tests {
         assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
         // (Ray Reconstruction and the Beer RR keys do something now, with RR.
         // No RR parameter at creation is theirs: see `render::dlss`.)
-        assert!(!hidden.contains(&"ray_reconstruction") && !hidden.contains(&"beer_rr") && !hidden.contains(&"rr_raw") && !hidden.contains(&"rr_rt_blend") && !hidden.contains(&"rt_ultra"), "{hidden:?}");
+        assert!(!hidden.contains(&"ray_reconstruction") && !hidden.contains(&"reflection_rays") && !hidden.contains(&"beer_rr") && !hidden.contains(&"rr_raw") && !hidden.contains(&"rr_rt_blend") && !hidden.contains(&"rt_ultra"), "{hidden:?}");
         // (Reflex does something now, live: see `render::reflex`.)
         assert!(!hidden.contains(&"reflex"), "{hidden:?}");
         // (Frame generation does something now, with Skodar: see `idle`.)
