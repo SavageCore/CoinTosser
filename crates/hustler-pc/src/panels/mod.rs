@@ -53,6 +53,27 @@ enum Event {
     Key { vk: u8, again: bool },
 }
 
+/// The internal render size and the output size for the full figures page:
+/// DLSS's own sizes where DLSS answers, else the title's draw scale of the
+/// output. The output is the setting's size, else the picture's.
+fn rendering_size(picture: [u32; 2]) -> Option<[(u32, u32); 2]> {
+    let (width, height) = settings::output().unwrap_or((picture[0], picture[1]));
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let render = if render::dlss::active() {
+        let (w, h) = render::dlss::render_size_for(width as i32, height as i32);
+        (w.max(0) as u32, h.max(0) as u32)
+    } else {
+        let scale = crate::scale::drawn_scale();
+        (
+            (width as f32 * scale).round() as u32,
+            (height as f32 * scale).round() as u32,
+        )
+    };
+    Some([render, (width, height)])
+}
+
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -359,8 +380,15 @@ impl Panels {
             let all = figures == 2;
             let load = self.load.get_or_insert_with(Load::default);
             let mut numbers = Figures::of_frames(&render::frames::last_minute());
+            // What Streamline showed for the last present (its own and the
+            // generated), else what was asked of it.
+            numbers.generated = match render::skodar::shown_each() {
+                shown @ 2.. => shown - 1,
+                _ => render::skodar::generating(),
+            };
             if all {
                 load.fill(&mut numbers, now);
+                numbers.rendering = rendering_size(self.picture);
             }
             let place = if settings::panel_left() { Place::Left } else { Place::Right };
             self.painted[1] = self.paint(&numbers.page(all), settings::panel_scale(), place);
