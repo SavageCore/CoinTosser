@@ -65,22 +65,32 @@ impl Figures {
         self.frame.filter(|&ms| ms > 0.0).map(|ms| 1000.0 / ms)
     }
 
-    /// What is shown, a second: the title's frames and the generated.
-    fn shown_rate(&self) -> String {
-        self.native_fps()
-            .map_or_else(|| "- fps".into(), |fps| format!("{:.0} fps", fps * self.shown_each() as f32))
+    /// The head: the title's own rate, with what is shown (its own and the
+    /// generated) in brackets while frame generation runs.
+    fn headline(&self) -> String {
+        match self.native_fps() {
+            Some(fps) if self.generated > 0 => {
+                format!("{fps:.0} ({:.0}) fps", fps * self.shown_each() as f32)
+            }
+            Some(fps) => format!("{fps:.0} fps"),
+            None => "- fps".into(),
+        }
     }
 
     fn short(&self) -> Page {
         let mut p = Page::wide(15.5);
         let y = p.more(2.2);
-        p.words([0.8, y], [4.6, 2.2], self.shown_rate(), How::of(TEXT).em(1.35).bold());
-        p.words([5.2, y], [4.4, 2.2], time(self.frame), How::of(QUIET).at(Side::Right));
+        let generating = self.generated > 0;
+        let (width, em) = if generating { (6.2, 1.0) } else { (4.6, 1.35) };
+        p.words([0.8, y], [width, 2.2], self.headline(), How::of(TEXT).em(em).bold());
+        if !generating {
+            p.words([5.2, y], [4.4, 2.2], time(self.frame), How::of(QUIET).at(Side::Right));
+        }
         p.words([9.8, y], [4.9, 2.2], format!("1% {}", rate(self.slow.map(|s| s[0]))), How::of(VALUE).at(Side::Right));
-        if self.generated > 0 {
+        if generating {
             if let Some(fps) = self.native_fps() {
                 let y = p.more(1.9);
-                p.words([0.8, y], [6.0, 1.9], format!("native {fps:.0} fps"), How::of(QUIET).em(0.9));
+                p.words([0.8, y], [6.0, 1.9], time(self.frame), How::of(QUIET).em(0.9));
                 let right = match self.rendering {
                     Some([render, _]) => format!("{}×{}", render.0, render.1),
                     None => format!("FG {}x · {:.0} fps", self.shown_each(), fps * self.generated as f32),
@@ -103,7 +113,7 @@ impl Figures {
         let mut p = Page::wide(WIDTH);
         p.more(0.35);
         let y = p.more(2.6);
-        p.words([MARGIN, y], [INSIDE, 2.6], self.shown_rate(), How::of(TEXT).em(1.9).bold());
+        p.words([MARGIN, y], [INSIDE, 2.6], self.headline(), How::of(TEXT).em(1.9).bold());
         p.words([MARGIN, y], [INSIDE, 2.6], time(self.frame), How::of(QUIET).em(1.2).at(Side::Right));
         // The lines are sixty frames a second and thirty.
         let y = p.more(3.6);
@@ -123,12 +133,6 @@ impl Figures {
         if let Some([hundredth, thousandth, longest]) = self.slow {
             for (what, t) in [("slowest 1%", hundredth), ("slowest 0.1%", thousandth), ("longest in a minute", longest)] {
                 line(&mut p, what, format!("{}   {}", rate(Some(t)), time(Some(t))), pace(t));
-            }
-        }
-        if self.generated > 0 {
-            if let Some(fps) = self.native_fps() {
-                let colour = self.frame.map_or(TEXT, pace);
-                line(&mut p, "native frames", format!("{fps:.0} fps"), colour);
             }
         }
         if let Some([render, output]) = self.rendering {
@@ -256,14 +260,15 @@ mod tests {
         f.generated = 1;
         f.rendering = Some([(1712, 960), (2560, 1440)]);
         let short = f.page(false);
-        assert!(short.text().contains(&"100 fps"), "{:?}", short.text());
-        assert!(short.text().contains(&"native 50 fps"), "{:?}", short.text());
+        assert!(short.text().contains(&"50 (100) fps"), "{:?}", short.text());
+        assert!(short.text().contains(&"20.0 ms"), "{:?}", short.text());
         assert!(short.text().contains(&"1712×960"), "{:?}", short.text());
         assert!(!short.text().iter().any(|t| t.contains("FG")), "{:?}", short.text());
         let all = f.page(true);
-        for said in ["native frames", "50 fps", "rendering", "1712 × 960 → 2560 × 1440"] {
+        for said in ["50 (100) fps", "rendering", "1712 × 960 → 2560 × 1440"] {
             assert!(all.text().contains(&said), "{said}: {:?}", all.text());
         }
+        assert!(!all.text().iter().any(|t| t.contains("native frames")), "{:?}", all.text());
         assert!(!all.text().iter().any(|t| t.contains("frame generation")), "{:?}", all.text());
         let mut native = Figures::of_frames(&[20.0; 100]);
         native.rendering = Some([(2560, 1440), (2560, 1440)]);
