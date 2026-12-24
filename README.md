@@ -80,6 +80,13 @@ taken — binaries do not belong in git):
   (Exit Game, GTA+ Unlock, RSG Account, Quicksave) fetched from their latest releases and
   hash-verified; no supplied pack and no NVIDIA binaries in git.
 
+VISE note: the generated `larp.exe` carries the game's COFF timestamp, but `pc-program`'s extra
+sections make its image 24 KiB larger than the game's, and VISE's stock profile matches on size +
+timestamp — so without help VISE waits forever for a matching image. `configure.ps1` clones the
+stock profile keyed to the generated exe (same build, hooks and natives; the title keeps its RVAs)
+whenever VISE profiles are present and none matches. So after installing VISE by any means, run
+`configure.cmd` once to create that clone; if a later VISE install wipes `bin\profiles\`, run it again.
+
 ### Known gaps
 
 - 58 listed compute programs are not yet translated by the local pack builder (translator limits:
