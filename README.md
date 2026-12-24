@@ -48,6 +48,8 @@ This repository contains no game files, game code, game assets, saves, caches or
 
 ## What has changed
 
+<!-- Maintainers: keep this section current — update it in the same commit as any user-visible change. -->
+
 Against the d137 source copy above (plus skodar's D3D12 note; his prebuilt-binaries commit is not
 taken — binaries do not belong in git):
 
@@ -55,7 +57,8 @@ taken — binaries do not belong in git):
   FidelityFX pass, with the mode ladder (DLAA at native) through NGX optimal sizes and a
   scaled-size fallback.
 - **Ray Reconstruction and Beer RR** — decoded G-buffer guides, camera matrices from the title's
-  viewport record, and bias masks; `beer_rr` composites raw reflections on, RT blend off, RT ultra.
+  viewport record, and bias masks; `beer_rr` composites raw reflections on, RT blend off, RT
+  ultra, and with raw on the reflections are traced at the drawn size (every ray).
 - **Skodar frame generation** — Streamline's proxy swap chain (DLSS-G plus Reflex through
   Streamline), eight-present retention of the tagged copies. Needs hardware-accelerated GPU
   scheduling.
@@ -66,7 +69,7 @@ taken — binaries do not belong in git):
 - **Pipelines before play, held at loading** — every known pipeline is compiled before the title
   starts (quitting keeps what is prepared), and while pipelines are being made at the load screen
   the title is held there until the queue has been empty for three seconds. A compiling banner
-  shows over the picture meanwhile.
+  shows over the picture meanwhile, and `compile-all.cmd` runs the same compile without launching.
 - **Blocky shadows fixed** — kept pipeline blobs are named by their static-sampler places, so a
   blob written under a different place assignment is never read back.
 - **The shader pack is made here** — `tools/pack-builder` rebuilds `render.pack` from your game
@@ -78,9 +81,9 @@ taken — binaries do not belong in git):
   Series choice) and launches directly after; the Ultimate Edition and Vice City Pack are
   unlocked by default, and configure clones the VISE profile keyed to the generated `larp.exe`
   so VISE attaches.
-- **Release CI** — a tag on `dev` builds and publishes a zip (GitHub) with the included mods
-  (Exit Game, GTA+ Unlock, RSG Account, Quicksave) fetched from their latest releases and
-  hash-verified; no supplied pack and no NVIDIA binaries in git.
+- **Release CI** — a tag on `dev` builds and publishes per-CPU zips (GitHub; `avx2`, `zen4`,
+  `zen5`) with the included mods (Exit Game, GTA+ Unlock, RSG Account, Quicksave) fetched from
+  their latest releases and hash-verified; no supplied pack and no NVIDIA binaries in git.
 
 VISE note: the generated `larp.exe` carries the game's COFF timestamp, but `pc-program`'s extra
 sections make its image 24 KiB larger than the game's, and VISE's stock profile matches on size +
@@ -96,9 +99,9 @@ whenever VISE profiles are present and none matches. So after installing VISE by
   program — the ray-tracing/structure-building ones whose supplied-pack code was hand-written).
   Their pipelines do not draw; a supplied pack still covers them via `LARP_PC_RENDER_PACK`.
   Closing this in `larp-shader` is the next pack-builder work.
-- Beer RR's raw-reflection trace chain, the RR hit-distance input, and the mask responsivity mode
-  are not ported (bias masks only; hit distance binds null, as in the old renderer's no-hit path).
-  RR evaluates on the decoded guides.
+- The RR hit-distance input and the mask responsivity mode are not ported (bias masks only; hit
+  distance binds null, as in the old renderer's no-hit path). RR evaluates on the decoded guides,
+  with traced raw reflections when raw is on.
 - Skodar's camera constants are projection-only with assumed FOV/near/far (no title camera is
   extracted), so generated frames are weakest at disocclusions.
 - The other frame-generator choices (`dlss`, `fsr`, `xess`) are visible in the menu but not wired
@@ -108,6 +111,8 @@ whenever VISE profiles are present and none matches. So after installing VISE by
 - `render.pipelines` is a recording, not generated locally: supply one with `--pipelines`, or the
   renderer learns its own list on this PC as it runs.
 - 8×8 blocky lamp/headlight tiles at night persist (also seen on other runners; separate issue).
+- A black band/shadow along the bottom of the screen, worst while driving, is reported and under
+  investigation; no matching fix has been identified in other runners yet.
 
 ## Where it comes from, and the licence
 
