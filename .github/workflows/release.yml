@@ -1,0 +1,129 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag must point at dev history
+        run: |
+          git fetch origin dev
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "tag $env:GITHUB_REF_NAME is not on dev; releases are cut from dev" }
+
+      # rust-toolchain.toml pins the toolchain; this action honours it.
+      - name: Rust
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Build
+        run: cargo build --release --locked -p hustler-game -p pack-builder
+
+      - name: Stage package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'dist/stage'
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force "$stage/bin/mods", "$stage/scripts" | Out-Null
+          Copy-Item target/release/hustler.exe, target/release/hustler_game.dll, target/release/pack-builder.exe "$stage/bin/"
+          Copy-Item configure.cmd, play.cmd, README.md $stage/
+          Copy-Item scripts/say.ps1, scripts/get-d3d12.ps1, scripts/get-nvidia-dlss.ps1, scripts/get-streamline.ps1, scripts/configure.ps1, scripts/play.ps1 "$stage/scripts/"
+          $listing = @('render.pipelines', 'bin/render.pipelines') | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($listing) {
+            Copy-Item $listing "$stage/bin/render.pipelines"
+          } else {
+            Write-Warning 'render.pipelines is not in the repository: packaging without the recorded listing (configure learns its own on first use)'
+          }
+
+      - name: Fetch mods, hash-verified
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $mods = 'dist/stage/bin/mods'
+          $tmp = Join-Path $env:TEMP 'hustler-mods'
+          New-Item -ItemType Directory -Force $tmp, $mods | Out-Null
+          function Get-Latest([string]$Repo) {
+            Invoke-RestMethod "https://api.github.com/repos/SavageCore/$Repo/releases/latest" -Headers @{ 'User-Agent' = 'hustler-release-ci' }
+          }
+          function Save-Checked([string]$Repo, [string]$File) {
+            $rel = Get-Latest $Repo
+            $asset = $rel.assets | Where-Object name -eq $File | Select-Object -First 1
+            $side = $rel.assets | Where-Object name -eq "$File.sha256" | Select-Object -First 1
+            if (-not $asset) { throw "$Repo latest release has no $File" }
+            if (-not $side) { throw "$Repo latest release has no $File.sha256 sidecar" }
+            $to = Join-Path $tmp $File
+            Invoke-WebRequest $asset.browser_download_url -OutFile $to -UseBasicParsing
+            $sideFile = "$to.sha256"
+            Invoke-WebRequest $side.browser_download_url -OutFile $sideFile -UseBasicParsing
+            $want = ((Get-Content $sideFile -Raw).Trim() -split '\s+')[0]
+            $got = (Get-FileHash $to -Algorithm SHA256).Hash
+            if ($got -ine $want) { throw "$File hash mismatch: want $want, got $got" }
+            Write-Output "verified $File ($Repo $($rel.tag_name))"
+            $to
+          }
+          foreach ($dll in @(
+            @{ Repo = 'larp-exit-game'; File = 'larp_exit_game.dll' },
+            @{ Repo = 'larp-gta-plus-unlock'; File = 'gta_plus_unlock.dll' },
+            @{ Repo = 'larp-rsg-account'; File = 'rsg_account.dll' }
+          )) {
+            $downloaded = Save-Checked $dll.Repo $dll.File
+            Copy-Item $downloaded "$mods/$($dll.File)"
+          }
+          # Quicksave ships a zip (dll + ini); its sidecar covers the zip itself.
+          $qs = Get-Latest 'larp-quicksave'
+          $zipAsset = $qs.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1
+          if (-not $zipAsset) { throw 'larp-quicksave latest release has no zip asset' }
+          $zipPath = Save-Checked 'larp-quicksave' $zipAsset.name
+          $qsDir = Join-Path $tmp 'quicksave'
+          Expand-Archive $zipPath -DestinationPath $qsDir -Force
+          foreach ($name in @('quicksave.dll', 'quicksave.ini')) {
+            $found = Get-ChildItem $qsDir -Recurse -Filter $name | Select-Object -First 1
+            if (-not $found) { throw "quicksave zip has no $name" }
+            Copy-Item $found.FullName "$mods/$name"
+          }
+          Write-Output 'mods staged:'; Get-ChildItem $mods | ForEach-Object { "  $($_.Name)  $($_.Length) bytes" }
+
+      - name: Zip package
+        run: |
+          $zip = "dist/Hustler-$env:GITHUB_REF_NAME-windows-x64.zip"
+          Compress-Archive -Path 'dist/stage/*' -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path $zip -Leaf)" | Set-Content "$zip.sha256" -Encoding ascii -NoNewline
+          Get-Item $zip, "$zip.sha256" | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hustler-${{ github.ref_name }}-windows-x64
+          path: dist/Hustler-*.zip*
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "dist/Hustler-$env:GITHUB_REF_NAME-windows-x64.zip"
+          $sidecar = "$zip.sha256"
+          $existing = gh release view $env:GITHUB_REF_NAME --json tagName 2>$null
+          if ($existing) {
+            gh release upload $env:GITHUB_REF_NAME $zip $sidecar --clobber
+            gh release edit $env:GITHUB_REF_NAME --title "Hustler $env:GITHUB_REF_NAME" --notes-file release-body.md
+          } else {
+            gh release create $env:GITHUB_REF_NAME $zip $sidecar --title "Hustler $env:GITHUB_REF_NAME" --notes-file release-body.md --verify-tag
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release failed (exit $LASTEXITCODE)" }
