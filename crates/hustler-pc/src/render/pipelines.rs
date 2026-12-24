@@ -644,6 +644,9 @@ impl Shared {
         }
         let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
         let name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
+        // (The places of its samplers are part of the name: what was kept under another assignment is not read, [`sampler_places::places`].)
+        let samplers: Vec<_> = stages.iter().map(|&(_, b)| &b.static_samplers[..]).collect();
+        let name = compiled::name(name, &sampler_places::places(&samplers));
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
         let lasting = stages.iter().all(|(_, b)| sampler_places::lasting(&b.static_samplers));

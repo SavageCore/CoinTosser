@@ -452,8 +452,9 @@ whatever the places are then: the pipeline reads through other samplers, and nei
 blotches on faces: the table the last pass looks colours up in was read without mixing. The driver's own files do not have this mistake.)
 
 Hence `sampler_places.rs`: the 27 samplers of the game's 27,649 programs are named to the driver before anything else is made with the device, always in
-one order, and stay. **The list may only grow at its end.** A pipeline with a sampler that is not in it is not kept. And because somebody else may
-have been first, an overlay or a mod, one program is kept with the others (`places.bin`) that reads through all 27 and has to read what it should;
+one order, and stay. **The list may only grow at its end.** A pipeline with a sampler that is not in it is not kept. Their places are also part of what a
+kept pipeline is named by, so what was kept under another order — or before the naming to the driver was written — is not read but made anew. And because
+somebody else may have been first, an overlay or a mod, one program is kept with the others (`places.bin`) that reads through all 27 and has to read what it should;
 if it does not, the kept pipelines are left alone in this run, and the log says why. That takes 5 ms.
 
 ## Structures for rays

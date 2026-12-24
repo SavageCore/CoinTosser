@@ -6,9 +6,11 @@
 //! all that the game's programs have before anything else is made with it, always in the order of [`ORDER`], and they stay ([`take`]).
 //!
 //! Somebody else may have been first all the same (an overlay, a mod). So one program is kept with the others that reads through every sampler of the
-//! list, and has to read what it should before any kept pipeline is used ([`hold`]).
+//! list, and has to read what it should before any kept pipeline is used ([`hold`]). And the places are part of what a kept pipeline is named by
+//! ([`places`]), so what was made under another order — or before the priming here was written — is not read but made anew.
 use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -70,6 +72,41 @@ fn words(s: &StaticSampler) -> Words {
 /// Whether each of these has its place in every run. What has another one is of no use on disk.
 pub(super) fn lasting(samplers: &[StaticSampler]) -> bool {
     samplers.iter().all(|s| ORDER.contains(&words(s)))
+}
+
+/// Part of what a kept pipeline is named by ([`places`]). Bump it when [`ORDER`] or the priming changes, so that what was kept under the old
+/// places is not read: a name with the same places as now is another name than with those of then.
+const GENERATION: u32 = 1;
+
+/// What the name of a kept pipeline takes besides its description, its signature and its programs: the places of its static samplers. Empty where
+/// none of its programs has one. A sampler that is not in [`ORDER`] takes this run's own number instead of a place: its pipeline is not kept
+/// ([`lasting`]), and its name is this run's alone either way. Without this a pipeline kept under another assignment of places — by an older
+/// program of ours, or with a changed [`ORDER`] — would be read here for the pipeline it is not: it sampled through other samplers, the sun's
+/// shadows as squares among them, and no error said so.
+pub(super) fn places(stages: &[&[StaticSampler]]) -> Vec<u8> {
+    if stages.iter().all(|s| s.is_empty()) {
+        return Vec::new();
+    }
+    let mut out = b"sampler places".to_vec();
+    out.extend(GENERATION.to_le_bytes());
+    for s in stages {
+        for sampler in *s {
+            match ORDER.iter().position(|o| *o == words(sampler)) {
+                Some(place) => out.extend((place as u32).to_le_bytes()),
+                None => {
+                    out.extend(u32::MAX.to_le_bytes());
+                    out.extend(run().to_le_bytes());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A number of this run's own.
+fn run() -> u128 {
+    static RUN: OnceLock<u128> = OnceLock::new();
+    *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
 }
 
 /// A root signature with these samplers, a texture (`t0`, in a table) and a buffer to write (`u0`). (`number`: with another one it is another
@@ -312,6 +349,38 @@ mod tests {
         let of = |max_lod| StaticSampler { filter: 0x15, address: [3; 3], lod_bias: 0.0, max_anisotropy: 1, comparison: 1, border: 0, min_lod: 0.0, max_lod };
         assert!(lasting(&[]) && lasting(&[of(12.0), of(12.0)]));
         assert!(!lasting(&[of(12.0), of(11.0)]));
+    }
+
+    #[test]
+    fn places_in_a_name_are_the_lists_and_another_samplers_are_this_runs() {
+        let sampler = |w: &Words| StaticSampler {
+            filter: w[0],
+            address: [w[1], w[2], w[3]],
+            lod_bias: f32::from_bits(w[4]),
+            max_anisotropy: w[5],
+            comparison: w[6],
+            border: w[7],
+            min_lod: f32::from_bits(w[8]),
+            max_lod: f32::from_bits(w[9]),
+        };
+        // (No static samplers: the name takes nothing, as it did before.)
+        assert!(places(&[]).is_empty() && places(&[&[]]).is_empty());
+        // (The fifth of the list is a comparing one: the sun's shadows read through it and the ninth.)
+        let both = [sampler(&ORDER[4]), sampler(&ORDER[0])];
+        let named = [both[0..1].to_vec(), both[1..2].to_vec()];
+        let slices: Vec<&[StaticSampler]> = named.iter().map(|v| &v[..]).collect();
+        let out = places(&slices);
+        assert_eq!(out, places(&slices), "the same in every run");
+        assert!(out.starts_with(b"sampler places"), "{out:?}");
+        assert!(out.ends_with(&[4u32.to_le_bytes(), 0u32.to_le_bytes()].concat()), "{out:?}");
+        assert_ne!(places(&[&both[1..2]]), places(&[&both[0..1]]), "another place another name");
+        // (One not in the list: this run's own number, after a mark no place has.)
+        let mut other = ORDER[0];
+        other[4] = 1.0f32.to_bits();
+        let own = places(&[&[sampler(&other)][..]]);
+        assert_eq!(own.len(), b"sampler places".len() + 4 + 4 + 16, "{own:?}");
+        assert_eq!(&own[b"sampler places".len() + 4..b"sampler places".len() + 8], &u32::MAX.to_le_bytes());
+        assert_ne!(own, out);
     }
 
     #[test]
