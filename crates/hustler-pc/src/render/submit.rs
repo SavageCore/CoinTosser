@@ -299,6 +299,8 @@ impl Submission {
         let began = Instant::now();
         // (If that fails the device is gone, and the next call says it.)
         let _ = self.mapper.before(queue);
+        // (Reflex: the first flush of a frame opens its submission; this is where ours execute.)
+        super::reflex::submit_begin();
         // SAFETY: closed lists of the queue's kind, which nobody records into before the card is through with them.
         unsafe { queue.ExecuteCommandLists(&g.group) };
         labels::went("called", which, began.elapsed().as_micros() as u64, g.group.len() as u64);
