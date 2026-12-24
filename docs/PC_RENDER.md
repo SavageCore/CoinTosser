@@ -395,15 +395,16 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   * A list does not hold on to the states set in it. One that was taken away goes when the card is through with all lists begun before that
     (`Submission::through`).
 * **`prepare.rs`: the step before play.** What is kept is of use to one driver only, so a first start and every new driver leave nothing. The start then has
-  everything compiled that the engine is known to create, and shows a window (`panels/waiting.rs`): how far it is, how long that takes, and "Play now" for
-  whoever does not want to wait. What is done by then stays, and the next start goes on there.
+  everything compiled that the engine is known to create, and shows a window (`panels/waiting.rs`): how far it is, how long that takes, and "Quit" for
+  whoever does not want to wait. The game begins only when everything is compiled; what is done by then stays either way, and the next start goes on
+  there.
   * Whether something is missing takes two seconds to find out (the lists have 111,000 pipelines, and each asks for its programs in the pack). From a hard
     disk it was 36, so the pack is read ahead there, in order: 6. Once nothing is missing, `ready-<number>.bin` says so (a number for each path the program
     was started from), with a name made of the card, its driver, the build of Direct3D, the pack and the lists, how long the list of what is kept was, and
     which file Windows had its half in. With that a start looks at six files.
   * Another process compiles: this program once more, from the same place, because of Windows' half. So what the compiler takes of memory goes with it. It
-    runs below normal priority, on all of the processor's threads but two. The two share a page of memory: how many are done of how many, whether the game
-    wants to begin, and at the end which files the driver and Windows have something of it in. If the game goes, the other one does, too, and one that
+    runs below normal priority, on all of the processor's threads but two. The two share a page of memory: how many are done of how many, whether the
+    player quit, and at the end which files the driver and Windows have something of it in. If the game goes, the other one does, too, and one that
     gives no sign of life for two minutes before it has said how much there is to do is ended.
   * How far it is goes by what is left to do and not by how many: a pipeline whose two programs the driver has just had takes it 3 ms, the first of a pair
     220 on average and one of the large programs of compute 15 seconds. The driver's time goes with the length of a program's code

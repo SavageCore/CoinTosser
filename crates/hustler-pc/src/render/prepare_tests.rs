@@ -167,8 +167,8 @@ fn some_of(list: &Path, every: usize, most: usize, to: &Path) -> usize {
     taken
 }
 
-/// Both sides, with the game's own programs and the card: the other process compiles what is missing, says how far it is, ends when nobody wants to wait
-/// any more, and the next one goes on there. What Windows has of it is known for as long as it is there.
+/// Both sides, with the game's own programs and the card: the other process compiles what is missing, says how far it is, ends when it is stopped (as
+/// quitting in the window stops it), and the next one goes on there. What Windows has of it is known for as long as it is there.
 #[test]
 fn another_process_compiles_what_is_missing() {
     let Some(gpu) = Gpu::get() else { return };
@@ -197,7 +197,7 @@ fn another_process_compiles_what_is_missing() {
         other.stdout(std::process::Stdio::null());
         other
     };
-    // Nobody wants to wait at all.
+    // Stopped at once, as quitting does: what is begun is ended and kept, and the next start below goes on there.
     assert_eq!(by_another(other(), &mut |_| false).unwrap().0, false);
     let first = open(&kept).unwrap().len() as u32;
     assert!(first <= half);
