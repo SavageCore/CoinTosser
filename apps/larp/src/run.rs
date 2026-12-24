@@ -402,7 +402,7 @@ fn set_up(program: Program, options: &Options) -> Result<Option<Ready>> {
     } else {
         bvh_builder(&image, &hash)?;
     }
-    // 12-22. How much of the output the title draws itself. Nothing without LARP_PC_SCALE.
+    // 12-22. How much of the output the title draws itself: `LARP_PC_SCALE`, else the whole output.
     if larp_game::hooks::hooks(&hash).is_some_and(|h| h.upscaler_mode.is_some()) {
         // SAFETY: this is the mapped image for this hash, before the title runs.
         unsafe { hustler_pc::scale::install(image.base()) }.map_err(anyhow::Error::msg)?;

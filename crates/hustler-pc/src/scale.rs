@@ -1,15 +1,15 @@
 //! How large the title draws its world under its own temporal upscaler (`LARP_PC_SCALE`).
 //!
-//! The title draws at two thirds of the output's width and height and leaves the rest to an upscaler of its own: a number in the code that
-//! sets that upscaler up. A console that shows 3840x2160 draws 2560x1440 that way; a PC that shows 2560x1440 gets 1706x960. With
-//! `LARP_PC_SCALE=1` it draws every pixel of the output, and its upscaler is left with what it does besides, the smoothing of edges. The
-//! title makes its targets for the number it finds, so it is changed before the title runs and nothing runs for it afterwards.
-//!
-//! Not set, nothing is changed.
+//! The title's own number for that upscaler is two thirds of the output's width and height: a console that shows 3840x2160 draws
+//! 2560x1440 that way. Here the title draws the whole output unless `LARP_PC_SCALE` asks for less: unset, it draws every pixel
+//! (`1`), and its upscaler is left with what it does besides, the smoothing of edges. The title makes its targets for the number
+//! it finds, so it is changed before the title runs and nothing runs for it afterwards.
 
 /// The upscaler's settings: `mov dword ptr [rcx + 0x90], 0.6667`, in the image of the one build the crate knows.
 const SETTING: usize = 0x28F_1E78;
 const TWO_THIRDS: f32 = f32::from_bits(0x3F2A_AAAB);
+/// The whole output: what an unset `LARP_PC_SCALE` draws at.
+const FULL: f32 = 1.0;
 /// What the title itself cuts a scale to.
 const LEAST: f32 = 0.2;
 
@@ -20,21 +20,28 @@ fn sets(scale: f32) -> [u8; 10] {
     code
 }
 
-/// What `LARP_PC_SCALE` asks for; `None`: the title's own.
+/// What `LARP_PC_SCALE` asks for; `None`: nothing asked.
 fn asked(value: Option<&str>) -> Result<Option<f32>, String> {
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
     match value.parse::<f32>() {
-        Ok(scale) if (LEAST..=1.0).contains(&scale) => Ok(Some(scale)),
+        Ok(scale) if (LEAST..=FULL).contains(&scale) => Ok(Some(scale)),
         _ => Err(format!("LARP_PC_SCALE={value}: a scale is a number from {LEAST} to 1")),
     }
 }
 
-/// Changes the scale, if one is asked for.
+/// The scale the title draws at: what `LARP_PC_SCALE` asks for, else the
+/// whole output. Both [`install`] and [`drawn_scale`] take it from here, so
+/// what is patched and what is reported cannot drift apart.
+fn chosen(value: Option<&str>) -> Result<f32, String> {
+    Ok(asked(value)?.unwrap_or(FULL))
+}
+
+/// Changes the scale to what `LARP_PC_SCALE` asks for, else the whole output.
 ///
 /// # Safety
 /// The image at `base` is the build this crate is for, mapped, and none of its code runs yet.
 pub unsafe fn install(base: usize) -> Result<(), String> {
-    let Some(scale) = asked(std::env::var("LARP_PC_SCALE").ok().as_deref())? else { return Ok(()) };
+    let scale = chosen(std::env::var("LARP_PC_SCALE").ok().as_deref())?;
     // SAFETY: the caller's; the bytes are compared first.
     unsafe { larp_loader::patch(base + SETTING, &sets(TWO_THIRDS), &sets(scale)) }.map_err(|e| format!("the title's scale: {e}"))?;
     tracing::info!("the title draws its world at {scale} of the output's width and height (its own: {TWO_THIRDS})");
@@ -42,12 +49,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
 }
 
 /// The scale the title draws at now: what `LARP_PC_SCALE` asks for, else
-/// its own two thirds.
+/// the whole output. (An invalid value never gets here: [`install`] has
+/// already refused it; the fallback is the default, not the title's own.)
 pub(crate) fn drawn_scale() -> f32 {
-    asked(std::env::var("LARP_PC_SCALE").ok().as_deref())
-        .ok()
-        .flatten()
-        .unwrap_or(TWO_THIRDS)
+    chosen(std::env::var("LARP_PC_SCALE").ok().as_deref()).unwrap_or(FULL)
 }
 
 #[cfg(test)]
@@ -62,6 +67,19 @@ mod tests {
         assert_eq!(asked(Some("0.77")), Ok(Some(0.77)));
         for wrong in ["1.5", "0", "0.1", "-1", "NaN", "inf", "full"] {
             assert!(asked(Some(wrong)).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn unset_draws_the_whole_output_and_an_asked_scale_wins() {
+        assert_eq!(chosen(None), Ok(1.0));
+        assert_eq!(chosen(Some("  ")), Ok(1.0));
+        assert_eq!(chosen(Some(" 1 ")), Ok(1.0));
+        assert_eq!(chosen(Some("0.77")), Ok(0.77));
+        assert_eq!(chosen(Some("0.5")), Ok(0.5));
+        assert_eq!(chosen(Some("0.2")), Ok(LEAST));
+        for wrong in ["1.5", "0", "0.1", "-1", "NaN", "inf", "full"] {
+            assert!(chosen(Some(wrong)).is_err(), "{wrong}");
         }
     }
 
