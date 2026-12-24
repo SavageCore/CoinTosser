@@ -53,7 +53,7 @@ enum Event {
     Key { vk: u8, again: bool },
 }
 
-/// The internal render size and the output size for the full figures page:
+/// The internal render size and the output size for the figures pages:
 /// DLSS's own sizes where DLSS answers, else the title's draw scale of the
 /// output. The output is the setting's size, else the picture's.
 fn rendering_size(picture: [u32; 2]) -> Option<[(u32, u32); 2]> {
@@ -388,8 +388,8 @@ impl Panels {
             };
             if all {
                 load.fill(&mut numbers, now);
-                numbers.rendering = rendering_size(self.picture);
             }
+            numbers.rendering = rendering_size(self.picture);
             let place = if settings::panel_left() { Place::Left } else { Place::Right };
             self.painted[1] = self.paint(&numbers.page(all), settings::panel_scale(), place);
         }
