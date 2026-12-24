@@ -273,6 +273,16 @@ pub(crate) fn wanted(target: Target) -> Option<f64> {
 /// off, and ray tracing quality on (kept where it already was on, crisp where it was off). While it is off, every key is as the player set it.
 fn effective(opts: &[Opt], target: Target) -> Option<f64> {
     let raw = |t: Target| opts.iter().find(|o| o.def.target == t).and_then(Opt::value);
+    // (The aim and speed vignette follows the plain vignette where the player has not said
+    // either way about it: `vignette = off` alone leaves the darkening that comes on at
+    // speed — the black band at the bottom of the picture while driving — where turning
+    // Vignette off is expected to take every darkening of the edges with it. An explicit
+    // `aim_vignette` stands either way. After larp-more-better's `aim_vignette_enabled`.)
+    if target == Target::ScreenEffect(ScreenEffect::AimVignette)
+        && let None = raw(target)
+    {
+        return raw(Target::ScreenEffect(ScreenEffect::Vignette));
+    }
     if raw(Target::BeerRr) == Some(1.0) {
         match target {
             Target::Upscaler | Target::RayReconstruction | Target::RrRaw | Target::RtUltra => return Some(1.0),
@@ -915,6 +925,25 @@ mod tests {
         let unset = opts("");
         assert_eq!(eff(&unset, Target::Upscaler), None);
         assert_eq!(eff(&unset, Target::RrRaw), None);
+    }
+
+    #[test]
+    fn the_aim_vignette_follows_the_vignette_unless_it_is_set() {
+        let aim = Target::ScreenEffect(ScreenEffect::AimVignette);
+        let eff = |text: &str| effective(&opts(text), aim);
+        // (Neither set: the game's own, kept. The plain vignette off takes the speed
+        // darkening with it; on leaves it.)
+        assert_eq!(eff(""), None);
+        assert_eq!(eff("vignette = off\n"), Some(0.0));
+        assert_eq!(eff("vignette = on\n"), Some(1.0));
+        // (An explicit aim vignette stands either way.)
+        assert_eq!(eff("vignette = off\naim_vignette = on\n"), Some(1.0));
+        assert_eq!(eff("vignette = on\naim_vignette = off\n"), Some(0.0));
+        assert_eq!(eff("aim_vignette = off\n"), Some(0.0));
+        // (The player's own values underneath are untouched.)
+        let mut only_vignette = opts("vignette = off\n");
+        assert_eq!(opt(&mut only_vignette, "aim_vignette").value(), None);
+        assert_eq!(opt(&mut only_vignette, "vignette").value(), Some(0.0));
     }
 
     #[test]
