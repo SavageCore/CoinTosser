@@ -252,8 +252,9 @@ fn tell(o: &Opt) {
         // (Beer RR composes at read time in `effective`; nothing's file value is rewritten for it.)
         Target::BeerRr if value == Some(1.0) => tracing::info!(
             "settings: beer_rr = on: effective upscaler = dlss, ray_reconstruction = on, rr_raw = on, rr_rt_blend = off, \
-             rt_ultra = on (kept if already on, crisp if off); Ray Reconstruction still does not evaluate until the guide \
-             decode lands, and Super Resolution is unchanged where Ray Reconstruction is unavailable"
+             rt_ultra = on (kept if already on, crisp if off); Ray Reconstruction evaluates on the decoded guides \
+             (its raw-reflections trace chain is not ported), and Super Resolution is unchanged where Ray \
+             Reconstruction is unavailable"
         ),
         _ => {}
     }
@@ -334,13 +335,13 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
     use Target::*;
-    let later = [FrameWarp, Sharpening, Sharpener, RayReconstruction, BeerRr, RrRaw, RrRtBlend, RtUltra, NeuralRendering, NeuralRenderingScale];
+    let later = [FrameWarp, Sharpening, Sharpener, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
-    // (`ray_reconstruction` stays idle until DLSS Ray Reconstruction evaluates here: its capability, feature
-    // creation and G-buffer identification are plumbed in `render::dlss`, but the guide decode pass and camera
-    // matrices are not ported yet, so a dispatch falls back to Super Resolution. See `render::dlss`.
-    // Beer RR and its raw/blend/ultra keys ride on that same decode, so they stay idle with it; their composite
-    // still counts at read time in `effective`, which is what `render::dlss` asks for.)
+    // (`ray_reconstruction` and Beer RR do something now: with DLSS wanted, the guide decode, the title's camera
+    // and the masks are handed to NGX Ray Reconstruction at a dispatch, in `render::dlss`, falling back to Super
+    // Resolution where anything is missing (its raw-reflections trace chain and specular hit-distance snapshot
+    // are not ported; see `render::dlss` there). Beer RR's composite counts at read time in `effective`, which
+    // is what `render::dlss` asks for.)
     // (`frame_generation`/`frame_generator` do something now: with
     // `frame_generator = skodar` Streamline's frame generation runs over
     // DLSS's depth and motion vectors, at the count `frame_generation`
@@ -740,7 +741,8 @@ mod tests {
         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
         // (`frame_generation`/`frame_generator` are not missing any more:
         // Skodar's Streamline frame generation takes them, see `idle`.)
-        let mut want = vec!["hdr", "ray_reconstruction"];
+        let mut want = vec!["hdr"];
+        // (`ray_reconstruction` does something now too: it evaluates in `render::dlss`, see `idle`.)
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
     }
@@ -913,8 +915,11 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["ray_reconstruction", "beer_rr", "rr_raw", "rr_rt_blend", "rt_ultra", "neural_rendering", "hdr", "sync_interval"];
+        let nothing = ["neural_rendering", "hdr", "sync_interval"];
         assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
+        // (Ray Reconstruction and the Beer RR keys do something now, with RR.
+        // No RR parameter at creation is theirs: see `render::dlss`.)
+        assert!(!hidden.contains(&"ray_reconstruction") && !hidden.contains(&"beer_rr") && !hidden.contains(&"rr_raw") && !hidden.contains(&"rr_rt_blend") && !hidden.contains(&"rt_ultra"), "{hidden:?}");
         // (Reflex does something now, live: see `render::reflex`.)
         assert!(!hidden.contains(&"reflex"), "{hidden:?}");
         // (Frame generation does something now, with Skodar: see `idle`.)

@@ -213,7 +213,29 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
     if output.depth() {
         return Err("DLSS: what the title calls the output is a depth texture".into());
     }
-    let exposure = if ask.bind_exposure && ask.exposure != 0 { Some(tex(ask.exposure, "exposure")?) } else { None };
+    // (Exposure is resolved where the title gave one, bound or not: Super
+    // Resolution binds it only where its contract says, Ray Reconstruction
+    // where it is there. Where Super Resolution would not bind it, one that
+    // does not resolve is simply not there for Ray Reconstruction either,
+    // rather than failing a dispatch Super Resolution could evaluate.)
+    let exposure = match (ask.exposure != 0, tex(ask.exposure, "exposure")) {
+        (true, Ok(t)) => Some(t),
+        (true, Err(why)) if ask.bind_exposure => return Err(why),
+        _ => None,
+    };
+    // Ray Reconstruction's guides, camera and masks, resolved here while
+    // this thread's recorder still holds the frame's state (the `aside`
+    // list below puts it away): the guides by the same pairing the
+    // recorder noted at their bind, the camera from the title's viewport
+    // record, the masks by their dispatch objects. Any of them missing
+    // leaves Ray Reconstruction to fall back in `dlss::run`; Super
+    // Resolution below is untouched either way.
+    let rr_on = super::dlss::rr_wanted() && !super::dlss::rr_broken();
+    let guides = rr_on.then(|| super::dlss::guides_for(ask.render, ask.vectors, ask.depth).ok()).flatten();
+    let camera = rr_on.then(|| title_camera(ask)).flatten();
+    let mask_tex = |object: usize| (object != 0).then(|| renderer.texture(object, true)).flatten();
+    let (reactive, transparency) = (mask_tex(ask.reactive), mask_tex(ask.transparency));
+    let depth_format = depth.view(None, false).map_or(0, |(words, _)| words[0]);
     let input = super::dlss::Inputs {
         color: color.viewed(false, 0).as_raw(),
         depth: depth.viewed(false, 0).as_raw(),
@@ -231,13 +253,23 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         max_render: ask.max_render,
         bind_exposure: ask.bind_exposure,
         auto_exposure: ask.auto_exposure,
-        depth_object: ask.depth,
-        vectors_object: ask.vectors,
         planes: ask.planes,
         fov: ask.fov,
+        guides,
+        camera,
+        reactive: reactive.clone(),
+        transparency: transparency.clone(),
+        depth_format,
+        depth_tex: Some(depth.clone()),
+        color_tex: Some(color.clone()),
     };
     let mut textures = vec![color, depth.clone(), vectors.clone(), output];
     textures.extend(exposure);
+    if let Some(g) = &input.guides {
+        textures.extend(g.targets.iter().cloned());
+    }
+    textures.extend(reactive);
+    textures.extend(transparency);
     let mut evaluated = Err("DLSS: no list of ours could be had for it".to_owned());
     // SAFETY: the caller's; the list is ours, opened by `aside`, and the textures are at home in it.
     let ran = unsafe {
@@ -260,6 +292,44 @@ unsafe fn dlss_in(r: &mut Recorder, ask: &super::dlss::Ask) -> Result<(), String
         });
     }
     done
+}
+
+/// The camera of the frame this dispatch draws, from the title's viewport
+/// record (`larp_game::hooks::Viewports`: the records `pass_postfx_chain_q`
+/// takes the dispatch's planes and field of view from), picked as it picks
+/// it — by the calling thread's flags between its two indices — and
+/// converted by [`super::dlss::camera_matrices`], which checks it against
+/// the dispatch. `None` where the record cannot be read or is not this
+/// dispatch's camera; Ray Reconstruction then falls back (see [`super::dlss`]'s
+/// camera section for why the record, not a bound buffer).
+fn title_camera(ask: &super::dlss::Ask) -> Option<[[[f32; 4]; 4]; 2]> {
+    let (Some(base), Some(v)) = (base(), crate::engine::places().ok().and_then(|p| p.viewports.as_ref().copied())) else {
+        return None;
+    };
+    let block = crate::engine::thread_block();
+    if block == 0 {
+        return None;
+    }
+    // SAFETY: the calling thread's block of the title's static thread-local
+    // data (this dispatch runs on a thread of the title's), the title's
+    // globals in its mapped image, and the index bounded so the record read
+    // is inside the table — as the old renderer's camera reader reads them.
+    let (matrix, perspective) = unsafe {
+        let flags = get::<u32>(block + v.thread_flags);
+        let index = get::<i32>(base + v.index[usize::from(flags & v.thread_mask != 0)]);
+        if !(0..16).contains(&index) {
+            return None;
+        }
+        let record = base + v.table + index as usize * v.record;
+        (get::<[[f32; 4]; 4]>(record + v.camera), get::<[f32; 4]>(record + v.perspective))
+    };
+    super::dlss::camera_matrices(
+        matrix,
+        perspective,
+        ask.planes,
+        ask.fov,
+        ask.flags & super::dlss::FFX_DEPTH_INVERTED != 0,
+    )
 }
 
 /// Runs `f` for a hook that is not about a context.
