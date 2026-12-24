@@ -638,8 +638,12 @@ impl Chain {
             (false, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
             (false, false) => (0, DXGI_PRESENT(0)),
         };
+        // (Reflex: this frame's submission ends and its present begins here.)
+        let frame = super::reflex::present_begin();
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
-        unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"))
+        let shown = unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"));
+        super::reflex::present_end(frame);
+        shown
     }
 }
 

@@ -539,7 +539,7 @@ macro_rules! original {
 macro_rules! slots {
     ($($slot:ident)*) => { $(static $slot: AtomicUsize = AtomicUsize::new(0);)* };
 }
-slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_UNLOCK O_RELEASE O_FRAME_END }
+slots! { O_TAKE O_ASYNC_TAKE O_FIRST_USE O_VIEW O_ARENA O_MATERIAL O_CREATE O_UNLOCK O_RELEASE O_FRAME_END O_INGAME_TICK }
 slots! { O_TABLE_VIEW O_TABLE_UNORDERED O_TABLE_CONSTANTS O_TABLE_BYTES O_FRAMES_LAID_OUT O_FRAMES_SHARED_OUT O_PAGE }
 slots! { O_VERTICES_DENTED O_VERTICES_EDITED O_VERTICES_MIXED }
 
@@ -1005,6 +1005,15 @@ extern "system" fn frame_ends() -> u64 {
     original!(O_FRAME_END, fn() -> u64,)
 }
 
+/// One frame of the game in play: Reflex sleeps the update thread and stamps the simulation's
+/// start before it, and its end after it ([`super::reflex`]; `larp_game::hooks::Hooks::ingame_tick`).
+extern "system" fn ingame_tick(state: usize) -> usize {
+    super::reflex::tick_begin();
+    let result = original!(O_INGAME_TICK, fn(usize) -> usize, state);
+    super::reflex::tick_end();
+    result
+}
+
 impl State {
     /// For the check of [`super::cached`]: now and then, what lay in the memory for frames and the engine did not say it is done with.
     fn forgotten(&self) {
@@ -1198,6 +1207,8 @@ fn hooks() -> Vec<Hook> {
         0x267_8250 FRAME_DONE frame_done;
         0x4FB_0A90 AWAIT queue_awaited;
         0x248_46D0 R15_R14_R13 frame_ends O_FRAME_END;
+        // (Push rsi, sub rsp 30h: `larp_game::hooks::Hooks::ingame_tick` for this build.)
+        0x81_2620 RSI_30 ingame_tick O_INGAME_TICK;
     };
     all.push(Hook { name: "take", rva: rva::TAKE, entry: R14_RSI_RDI_RBX, by: take as *const () as usize, original: Some(&O_TAKE) });
     all.push(Hook { name: "async_take", rva: rva::TAKE_ASYNC, entry: R14_RSI_RDI_RBX, by: async_take as *const () as usize, original: Some(&O_ASYNC_TAKE) });

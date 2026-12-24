@@ -17,6 +17,7 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 //! * [`ngx`]: NVIDIA's NGX loaded, and asked whether DLSS Super Resolution is there. [`dlss`]: DLSS in the title's FidelityFX pass.
+//! * [`reflex`]: NVIDIA Reflex (the driver's low latency mode) through NVAPI, where the driver has it.
 mod ahead;
 pub mod bindings;
 pub(crate) mod buffers;
@@ -74,6 +75,7 @@ pub(crate) mod programs;
 pub(crate) mod rays;
 pub(crate) mod read_back;
 pub(crate) mod recorder;
+pub(crate) mod reflex;
 mod rectangles;
 pub(crate) mod records;
 pub(crate) mod resources;
