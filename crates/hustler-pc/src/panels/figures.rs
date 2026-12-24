@@ -19,6 +19,10 @@ pub(super) struct Figures {
     pub(super) memory: Option<[u64; 2]>,
     /// Pipelines that are being made.
     pub(super) waiting: u64,
+    /// Frames generated to each of the title's (0: off), as last shown.
+    pub(super) generated: u32,
+    /// The internal render size and the output size, when known.
+    pub(super) rendering: Option<[(u32, u32); 2]>,
 }
 
 /// Columns of the graph.
@@ -51,12 +55,40 @@ impl Figures {
         if all { self.whole() } else { self.short() }
     }
 
+    /// Frames shown for each of the title's: its own and the generated.
+    fn shown_each(&self) -> u32 {
+        1 + self.generated
+    }
+
+    /// The title's own rate, frames a second.
+    fn native_fps(&self) -> Option<f32> {
+        self.frame.filter(|&ms| ms > 0.0).map(|ms| 1000.0 / ms)
+    }
+
+    /// What is shown, a second: the title's frames and the generated.
+    fn shown_rate(&self) -> String {
+        self.native_fps()
+            .map_or_else(|| "- fps".into(), |fps| format!("{:.0} fps", fps * self.shown_each() as f32))
+    }
+
     fn short(&self) -> Page {
         let mut p = Page::wide(15.5);
         let y = p.more(2.2);
-        p.words([0.8, y], [4.6, 2.2], rate(self.frame), How::of(TEXT).em(1.35).bold());
+        p.words([0.8, y], [4.6, 2.2], self.shown_rate(), How::of(TEXT).em(1.35).bold());
         p.words([5.2, y], [4.4, 2.2], time(self.frame), How::of(QUIET).at(Side::Right));
         p.words([9.8, y], [4.9, 2.2], format!("1% {}", rate(self.slow.map(|s| s[0]))), How::of(VALUE).at(Side::Right));
+        if self.generated > 0 {
+            if let Some(fps) = self.native_fps() {
+                let y = p.more(1.9);
+                p.words([0.8, y], [6.0, 1.9], format!("native {fps:.0} fps"), How::of(QUIET).em(0.9));
+                p.words(
+                    [7.0, y],
+                    [7.7, 1.9],
+                    format!("FG {}x · {:.0} fps", self.shown_each(), fps * self.generated as f32),
+                    How::of(QUIET).em(0.9).at(Side::Right),
+                );
+            }
+        }
         p
     }
 
@@ -67,7 +99,7 @@ impl Figures {
         let mut p = Page::wide(WIDTH);
         p.more(0.35);
         let y = p.more(2.6);
-        p.words([MARGIN, y], [INSIDE, 2.6], rate(self.frame), How::of(TEXT).em(1.9).bold());
+        p.words([MARGIN, y], [INSIDE, 2.6], self.shown_rate(), How::of(TEXT).em(1.9).bold());
         p.words([MARGIN, y], [INSIDE, 2.6], time(self.frame), How::of(QUIET).em(1.2).at(Side::Right));
         // The lines are sixty frames a second and thirty.
         let y = p.more(3.6);
@@ -88,6 +120,26 @@ impl Figures {
             for (what, t) in [("slowest 1%", hundredth), ("slowest 0.1%", thousandth), ("longest in a minute", longest)] {
                 line(&mut p, what, format!("{}   {}", rate(Some(t)), time(Some(t))), pace(t));
             }
+        }
+        if self.generated > 0 {
+            if let Some(fps) = self.native_fps() {
+                let colour = self.frame.map_or(TEXT, pace);
+                line(&mut p, "native frames", format!("{fps:.0} fps"), colour);
+                line(
+                    &mut p,
+                    "frame generation",
+                    format!("{}x · {:.0} fps generated", self.shown_each(), fps * self.generated as f32),
+                    colour,
+                );
+            }
+        }
+        if let Some([render, output]) = self.rendering {
+            let value = if render == output {
+                format!("{} × {} (native)", render.0, render.1)
+            } else {
+                format!("{} × {} → {} × {}", render.0, render.1, output.0, output.1)
+            };
+            line(&mut p, "rendering", value, TEXT);
         }
         if self.card.is_some() || self.card_memory.is_some() {
             p.more(0.35);
@@ -198,5 +250,27 @@ mod tests {
         // Without a frame there are no numbers, and nothing is divided by nought.
         assert_eq!(Figures::default().page(false).text(), ["- fps", "- ms", "1% - fps"]);
         Figures::default().page(true);
+    }
+
+    #[test]
+    fn native_and_generated_fps_and_the_rendering_size_have_lines() {
+        let mut f = Figures::of_frames(&[20.0; 100]);
+        f.generated = 1;
+        f.rendering = Some([(1712, 960), (2560, 1440)]);
+        let short = f.page(false);
+        assert!(short.text().contains(&"100 fps"), "{:?}", short.text());
+        assert!(short.text().contains(&"native 50 fps"), "{:?}", short.text());
+        assert!(short.text().contains(&"FG 2x · 50 fps"), "{:?}", short.text());
+        let all = f.page(true);
+        for said in ["native frames", "50 fps", "frame generation", "2x · 50 fps generated", "rendering", "1712 × 960 → 2560 × 1440"] {
+            assert!(all.text().contains(&said), "{said}: {:?}", all.text());
+        }
+        let mut native = Figures::of_frames(&[20.0; 100]);
+        native.rendering = Some([(2560, 1440), (2560, 1440)]);
+        assert!(
+            native.page(true).text().contains(&"2560 × 1440 (native)"),
+            "{:?}",
+            native.page(true).text()
+        );
     }
 }

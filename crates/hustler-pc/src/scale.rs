@@ -41,6 +41,15 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// The scale the title draws at now: what `LARP_PC_SCALE` asks for, else
+/// its own two thirds.
+pub(crate) fn drawn_scale() -> f32 {
+    asked(std::env::var("LARP_PC_SCALE").ok().as_deref())
+        .ok()
+        .flatten()
+        .unwrap_or(TWO_THIRDS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
