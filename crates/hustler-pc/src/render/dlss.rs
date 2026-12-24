@@ -15,6 +15,13 @@
 //! guides latches Ray Reconstruction off with the reason why — the guide decode pass and the camera matrices Ray
 //! Reconstruction takes are not carried here yet — while Super Resolution below evaluates exactly as before. The setting
 //! stays idle in `crate::settings` until Ray Reconstruction actually evaluates.
+//!
+//! Beer RR (`beer_rr = on`) composes DLSS + Ray Reconstruction + raw reflections on top of that plumbing at read time
+//! (`crate::settings`), and [`RrRawRoute`] carries its effective values here. In the old renderer none of raw
+//! reflections, the RR/RT blend or RT ultra is an NGX Ray Reconstruction parameter: raw reflections are its guide/hit
+//! decode chain, the blend a shader strip it only logs at Ray Reconstruction creation, and RT ultra a denoiser preset
+//! of its own — so the parameter-level part here is Ray Reconstruction's existing creation set, and the rest stays
+//! pending the guide decode, with Super Resolution falling back exactly as above.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -91,9 +98,31 @@ static RR_BROKEN: AtomicBool = AtomicBool::new(false);
 /// dispatch while Ray Reconstruction is wanted with DLSS and not latched off, so binds go unexamined otherwise.
 static RR_WATCHING: AtomicBool = AtomicBool::new(false);
 
-/// Whether the player asked for Ray Reconstruction (`ray_reconstruction = on`).
+/// Whether the player asked for Ray Reconstruction (`ray_reconstruction = on`, or Beer RR composes it on).
 pub(crate) fn rr_wanted() -> bool {
     crate::settings::wanted(Target::RayReconstruction) == Some(1.0)
+}
+
+/// Beer RR's raw-reflections route, at its effective values (`crate::settings` composes Beer RR there): raw
+/// reflections on, the RR/RT blend off, ray tracing quality on while Beer RR is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RrRawRoute {
+    pub(crate) beer_rr: bool,
+    pub(crate) raw_reflections: bool,
+    pub(crate) rt_blend: bool,
+    pub(crate) rt_ultra: bool,
+}
+
+impl RrRawRoute {
+    fn from_effective(beer_rr: bool, raw_reflections: bool, rt_blend: bool, rt_ultra: bool) -> Self {
+        Self { beer_rr, raw_reflections, rt_blend, rt_ultra }
+    }
+}
+
+/// The Beer RR route as the player effectively set it.
+fn rr_raw_route() -> RrRawRoute {
+    let on = |target: Target| crate::settings::wanted(target) == Some(1.0);
+    RrRawRoute::from_effective(on(Target::BeerRr), on(Target::RrRaw), on(Target::RrRtBlend), on(Target::RtUltra))
 }
 
 /// Whether the recorder notes G-buffer binds now ([`RR_WATCHING`]).
@@ -391,7 +420,7 @@ fn guides_for(render: [u32; 2], vectors: usize, depth: usize) -> Result<Guides, 
 
 /// Ray Reconstruction's step at a dispatch, said (and latched) once: its library and capability first, then the
 /// guides, then what is not ported. `(latch, why)`: a latch ends the asking for this run; a missing guide does not.
-fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs) -> Option<(bool, String)> {
+fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs, route: RrRawRoute) -> Option<(bool, String)> {
     if !ngx.rr_available() {
         let cap = &ngx.capability;
         return Some((
@@ -413,7 +442,9 @@ fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs) -> Option<(bool, String)> {
             format!(
                 "the title's G-buffer guides were identified ({}x{} at render {}x{}, albedo sRGB {}, guide textures {:?}) \
                  but the guide decode pass and the camera matrices (WorldToViewMatrix, ViewToClipMatrix) are not ported to \
-                 Hustler yet; the dispatch's planes {:?} and fov {} give the projection only",
+                 Hustler yet; the dispatch's planes {:?} and fov {} give the projection only; the Beer RR route (beer_rr {}, \
+                 raw reflections {}, RR/RT blend {}, RT ultra {}) is guide-decode/shader-level in the old renderer and stays \
+                 pending that decode here",
                 guides.size[0],
                 guides.size[1],
                 input.render[0],
@@ -422,6 +453,10 @@ fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs) -> Option<(bool, String)> {
                 guides.targets.iter().map(|t| t.id).collect::<Vec<_>>(),
                 input.planes,
                 input.fov,
+                route.beer_rr,
+                route.raw_reflections,
+                route.rt_blend,
+                route.rt_ultra,
             ),
         )),
     }
@@ -431,11 +466,11 @@ fn rr_blocker(ngx: &ngx::Ngx, input: &Inputs) -> Option<(bool, String)> {
 static RR_FELL_BACK: Mutex<Option<String>> = Mutex::new(None);
 
 /// Notes (once per reason) and, where permanent, latches Ray Reconstruction off. Super Resolution is untouched.
-fn note_rr_blocker(ngx: &ngx::Ngx, input: &Inputs) {
+fn note_rr_blocker(ngx: &ngx::Ngx, input: &Inputs, route: RrRawRoute) {
     if !rr_wanted() || RR_BROKEN.load(Relaxed) {
         return;
     }
-    let Some((latch, why)) = rr_blocker(ngx, input) else { return };
+    let Some((latch, why)) = rr_blocker(ngx, input, route) else { return };
     {
         let mut said = RR_FELL_BACK.lock().unwrap_or_else(|e| e.into_inner());
         if said.as_deref() != Some(why.as_str()) {
@@ -980,7 +1015,8 @@ pub(crate) fn run(list: &ID3D12GraphicsCommandList7, input: &Inputs) -> Result<(
 
 /// Makes the feature for `input` on `list` if it is not there yet, sets every parameter of this dispatch, and evaluates it.
 fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -> Result<(), String> {
-    note_rr_blocker(ngx, input);
+    let route = rr_raw_route();
+    note_rr_blocker(ngx, input, route);
     let quality = sr_quality(input.render, input.upscale);
     let flags = create_flags(input);
     let wanted_render = [input.max_render[0].max(input.render[0]), input.max_render[1].max(input.render[1])];
@@ -989,7 +1025,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -
     let at = match made.iter().position(|f| f.wanted_render == wanted_render && f.upscale == input.upscale && f.flags == flags && f.quality == quality) {
         Some(at) => at,
         None => {
-            let (handle, params) = create(list, ngx, wanted_render, input.upscale, flags, quality, ngx::FEATURE_SUPER_SAMPLING, false)?;
+            let (handle, params) = create(list, ngx, wanted_render, input.upscale, flags, quality, ngx::FEATURE_SUPER_SAMPLING, false, route)?;
             made.push(Feature { wanted_render, upscale: input.upscale, flags, quality, handle, params, evaluated: false });
             made.len() - 1
         }
@@ -1025,8 +1061,13 @@ fn evaluate(list: &ID3D12GraphicsCommandList7, ngx: &ngx::Ngx, input: &Inputs) -
 
 /// Makes one feature (`feature`: Super Resolution or Ray Reconstruction, `rr` saying which parameters it takes) on
 /// `list` for a render size up to `wanted_render` and an output of `upscale`. Returns its handle and the parameter
-/// map made for it, which the caller keeps with the feature. Ray Reconstruction's own creation parameters are set
-/// here, where a raw-reflection route would add its flags next.
+/// map made for it, which the caller keeps with the feature.
+///
+/// Ray Reconstruction's creation parameters are exactly the old renderer's (`DLSS.Denoise.Mode`,
+/// `DLSS.Roughness.Mode`, `DLSS.Use.HW.Depth` and the preset hints — `larp-gpu` `dlss.rs` at its Ray Reconstruction
+/// branch): it sets no further NGX parameter for raw reflections, the RR/RT blend or RT ultra, which there are
+/// guide-decode/shader-level (the blend is only logged at creation). So `route` adds no parameter here; it is logged
+/// with the feature and stays pending the guide decode slice, exactly as [`rr_blocker`] says at a dispatch.
 fn create(
     list: &ID3D12GraphicsCommandList7,
     ngx: &ngx::Ngx,
@@ -1036,6 +1077,7 @@ fn create(
     quality: i32,
     feature: i32,
     rr: bool,
+    route: RrRawRoute,
 ) -> Result<(usize, usize), String> {
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -1081,6 +1123,16 @@ fn create(
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         return Err(format!("DLSS: making the feature failed ({})", ngx::result_text(result)));
+    }
+    if rr {
+        tracing::info!(
+            beer_rr = route.beer_rr,
+            rr_raw = route.raw_reflections,
+            rr_rt_blend = route.rt_blend,
+            rt_ultra = route.rt_ultra,
+            "DLSS Ray Reconstruction: Beer RR route carried at creation; raw reflections, the blend and RT ultra are \
+             guide-decode/shader-level in the old renderer and pending the guide decode here"
+        );
     }
     tracing::info!(
         render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
@@ -1197,6 +1249,17 @@ mod tests {
         assert!(pick(&[at(98, [2560, 1440], false)], 100, render).is_err());
         assert!(pick(&[resolve, at(98, [2560, 1440], true)], 100, render).is_err());
         assert!(pick(&[resolve, at(100, [1280, 720], true)], 100, render).is_err());
+    }
+
+    #[test]
+    fn beer_rr_route_is_raw_on_blend_off_and_rt_ultra_on() {
+        // (Beer RR effective: `crate::settings` composes dlss + RR + raw on, blend off, ultra on.)
+        let beer = RrRawRoute::from_effective(true, true, false, true);
+        assert!(beer.beer_rr && beer.raw_reflections && !beer.rt_blend && beer.rt_ultra);
+        let plain = RrRawRoute::from_effective(false, false, true, false);
+        assert!(!plain.beer_rr && !plain.raw_reflections && plain.rt_blend && !plain.rt_ultra);
+        // (No NGX parameter beyond the old renderer's Ray Reconstruction set: hints stay the NGX default model.)
+        assert!(rr_preset_hints(RR_PRESET_DEFAULT).iter().all(|&(_, preset)| preset == RR_PRESET_DEFAULT));
     }
 
     #[test]

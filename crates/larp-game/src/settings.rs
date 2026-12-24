@@ -47,6 +47,18 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// Beer RR (Crisp Reflections): a composite toggle, 0 off, 1 on. While
+    /// on, the effective upscaler is DLSS, Ray Reconstruction is on, raw
+    /// reflections are on, the RR/RT blend is off and ray tracing quality
+    /// is on (kept where it already was, crisp where it was off); the
+    /// player's own values for those keys are left as they were set.
+    BeerRr,
+    /// Raw reflections under Ray Reconstruction (Beer RR): 0 off, 1 on.
+    RrRaw,
+    /// The RR ray-tracing blend: 0 off, 1 on. Beer RR turns it off.
+    RrRtBlend,
+    /// Ray tracing quality (the old renderer's RT ultra): 0 off, 1 on.
+    RtUltra,
     /// DLSS 5 neural rendering on the finished picture
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
@@ -103,7 +115,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::BeerRr | Target::RrRaw | Target::RrRtBlend | Target::RtUltra => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
@@ -134,6 +146,10 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::BeerRr
+            | Target::RrRaw
+            | Target::RrRtBlend
+            | Target::RtUltra
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
@@ -532,6 +548,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "beer_rr",
+        page: Page::Picture,
+        label: "Beer RR (Crisp Reflections)",
+        about: "Crisp raw reflections on Ray Reconstruction: DLSS upscaling, Ray Reconstruction on, raw reflections on, the RR/RT blend off, ray tracing quality on. Your own values for those are kept underneath.",
+        target: Target::BeerRr,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_BEER_RR"),
+    },
+    Setting {
+        key: "rr_raw",
+        page: Page::Picture,
+        label: "Raw reflections",
+        about: "Raw (unblended) ray-traced reflections under Ray Reconstruction, as Beer RR uses them. Needs Ray Reconstruction.",
+        target: Target::RrRaw,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RR_RAW"),
+    },
+    Setting {
+        key: "rr_rt_blend",
+        page: Page::Picture,
+        label: "RR ray tracing blend",
+        about: "Blend the ray-traced reflections with the title's own under Ray Reconstruction. Beer RR turns it off for raw reflections.",
+        target: Target::RrRtBlend,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RR_RT_BLEND"),
+    },
+    Setting {
+        key: "rt_ultra",
+        page: Page::Picture,
+        label: "Ray tracing quality",
+        about: "The old renderer's RT ultra (crisp) ray tracing quality. Beer RR turns it on where it was off and keeps it where it was on.",
+        target: Target::RtUltra,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RT_ULTRA"),
     },
     Setting {
         key: "neural_rendering",
@@ -1013,6 +1069,33 @@ mod tests {
         assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
         let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
         assert_eq!(choices, [("left", 0.0), ("right", 1.0)]);
+    }
+
+    #[test]
+    fn beer_rr_keys_match_the_lmb_names_on_the_picture_page() {
+        for (key, target, label, env) in [
+            ("beer_rr", Target::BeerRr, "Beer RR (Crisp Reflections)", "LARP_BEER_RR"),
+            ("rr_raw", Target::RrRaw, "Raw reflections", "LARP_RR_RAW"),
+            ("rr_rt_blend", Target::RrRtBlend, "RR ray tracing blend", "LARP_RR_RT_BLEND"),
+            ("rt_ultra", Target::RtUltra, "Ray tracing quality", "LARP_RT_ULTRA"),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key}"));
+            assert_eq!(def.page, Page::Picture, "{key}");
+            assert_eq!(def.target, target, "{key}");
+            assert_eq!(def.label, label, "{key}");
+            assert_eq!(def.env, Some(env), "{key}");
+            assert_eq!(def.choices, SWITCH, "{key}");
+            assert_eq!(def.target.layer_default(), Some("off"), "{key}");
+            assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
+            assert_eq!(def.when, When::Now, "{key}");
+            assert!(lines(def.about, 74) <= 3, "{key}: {}", def.about);
+        }
+        // (Beside Ray Reconstruction, which Beer RR composes.)
+        let at = |key: &str| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("beer_rr"), at("ray_reconstruction") + 1);
+        assert_eq!(at("rr_raw"), at("beer_rr") + 1);
+        assert_eq!(at("rr_rt_blend"), at("rr_raw") + 1);
+        assert_eq!(at("rt_ultra"), at("rr_rt_blend") + 1);
     }
 
     #[test]

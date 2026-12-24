@@ -249,14 +249,36 @@ fn tell(o: &Opt) {
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        // (Beer RR composes at read time in `effective`; nothing's file value is rewritten for it.)
+        Target::BeerRr if value == Some(1.0) => tracing::info!(
+            "settings: beer_rr = on: effective upscaler = dlss, ray_reconstruction = on, rr_raw = on, rr_rt_blend = off, \
+             rt_ultra = on (kept if already on, crisp if off); Ray Reconstruction still does not evaluate until the guide \
+             decode lands, and Super Resolution is unchanged where Ray Reconstruction is unavailable"
+        ),
         _ => {}
     }
 }
 
 /// What the player wants of one thing: what an environment variable says where there is one, else what stands in the file; none where nothing
-/// is set, or the settings are not loaded yet.
+/// is set, or the settings are not loaded yet. Beer RR (`beer_rr = on`) composes here, at read time only (see [`effective`]): the file's own
+/// values for the keys it composes are left as the player set them.
 pub(crate) fn wanted(target: Target) -> Option<f64> {
-    state().as_ref()?.opts.iter().find(|o| o.def.target == target)?.value()
+    let guard = state();
+    effective(&guard.as_ref()?.opts, target)
+}
+
+/// One thing's effective value among `opts`. While Beer RR is on: upscaler DLSS, Ray Reconstruction on, raw reflections on, the RR/RT blend
+/// off, and ray tracing quality on (kept where it already was on, crisp where it was off). While it is off, every key is as the player set it.
+fn effective(opts: &[Opt], target: Target) -> Option<f64> {
+    let raw = |t: Target| opts.iter().find(|o| o.def.target == t).and_then(Opt::value);
+    if raw(Target::BeerRr) == Some(1.0) {
+        match target {
+            Target::Upscaler | Target::RayReconstruction | Target::RrRaw | Target::RtUltra => return Some(1.0),
+            Target::RrRtBlend => return Some(0.0),
+            _ => {}
+        }
+    }
+    raw(target)
 }
 
 /// Whether one of the engine's effects of the screen stays.
@@ -312,11 +334,13 @@ pub(crate) fn shown() -> Vec<Shown> {
 /// This program has nothing for it to change (yet).
 fn idle(of: &Setting) -> bool {
     use Target::*;
-    let later = [FrameWarp, Sharpening, Sharpener, RayReconstruction, NeuralRendering, NeuralRenderingScale];
+    let later = [FrameWarp, Sharpening, Sharpener, RayReconstruction, BeerRr, RrRaw, RrRtBlend, RtUltra, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
     // (`ray_reconstruction` stays idle until DLSS Ray Reconstruction evaluates here: its capability, feature
     // creation and G-buffer identification are plumbed in `render::dlss`, but the guide decode pass and camera
-    // matrices are not ported yet, so a dispatch falls back to Super Resolution. See `render::dlss`.)
+    // matrices are not ported yet, so a dispatch falls back to Super Resolution. See `render::dlss`.
+    // Beer RR and its raw/blend/ultra keys ride on that same decode, so they stay idle with it; their composite
+    // still counts at read time in `effective`, which is what `render::dlss` asks for.)
     // (`frame_generation`/`frame_generator` do something now: with
     // `frame_generator = skodar` Streamline's frame generation runs over
     // DLSS's depth and motion vectors, at the count `frame_generation`
@@ -698,6 +722,10 @@ mod tests {
             ("resolution", "2560x1440", Some(size(2560, 1440))),
             ("resolution", "2560x1441", None),
             ("hdr", "true", Some(1.0)),
+            ("beer_rr", "on", Some(1.0)),
+            ("rr_raw", "1", Some(1.0)),
+            ("rr_rt_blend", "off", Some(0.0)),
+            ("rt_ultra", "true", Some(1.0)),
             ("upscaler", "off", Some(0.0)),
             ("first_person", "1", Some(1.0)),
         ];
@@ -848,9 +876,44 @@ mod tests {
     }
 
     #[test]
+    fn beer_rr_composites_at_read_time_and_leaves_the_players_values() {
+        let mut all = opts("beer_rr = on\nupscaler = fsr\nray_reconstruction = off\nrr_raw = off\nrr_rt_blend = on\nrt_ultra = off\n");
+        let eff = |all: &[Opt], target: Target| effective(all, target);
+        assert_eq!(eff(&all, Target::Upscaler), Some(1.0), "dlss");
+        assert_eq!(eff(&all, Target::RayReconstruction), Some(1.0));
+        assert_eq!(eff(&all, Target::RrRaw), Some(1.0));
+        assert_eq!(eff(&all, Target::RrRtBlend), Some(0.0));
+        assert_eq!(eff(&all, Target::RtUltra), Some(1.0), "crisp where it was off");
+        // (The player's own values underneath are untouched.)
+        assert_eq!(opt(&mut all, "upscaler").value(), Some(2.0));
+        assert_eq!(opt(&mut all, "ray_reconstruction").value(), Some(0.0));
+        assert_eq!(opt(&mut all, "rr_raw").value(), Some(0.0));
+        assert_eq!(opt(&mut all, "rr_rt_blend").value(), Some(1.0));
+        assert_eq!(opt(&mut all, "rt_ultra").value(), Some(0.0));
+        assert_eq!(eff(&all, Target::BeerRr), Some(1.0));
+        // (Kept where it already was on: still on, not a different value.)
+        let kept = opts("beer_rr = on\nrt_ultra = on\n");
+        assert_eq!(eff(&kept, Target::RtUltra), Some(1.0));
+        // (Nothing set but Beer RR: the composite still says DLSS + RR + raw, blend explicitly off.)
+        let bare = opts("beer_rr = on\n");
+        assert_eq!(eff(&bare, Target::Upscaler), Some(1.0));
+        assert_eq!(eff(&bare, Target::RrRtBlend), Some(0.0));
+        // (Beer RR off: everything is as the player set it.)
+        let off = opts("beer_rr = off\nupscaler = fsr\nray_reconstruction = off\nrr_rt_blend = on\n");
+        assert_eq!(eff(&off, Target::Upscaler), Some(2.0));
+        assert_eq!(eff(&off, Target::RayReconstruction), Some(0.0));
+        assert_eq!(eff(&off, Target::RrRaw), None);
+        assert_eq!(eff(&off, Target::RrRtBlend), Some(1.0));
+        assert_eq!(eff(&off, Target::RtUltra), None);
+        let unset = opts("");
+        assert_eq!(eff(&unset, Target::Upscaler), None);
+        assert_eq!(eff(&unset, Target::RrRaw), None);
+    }
+
+    #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["ray_reconstruction", "neural_rendering", "hdr", "sync_interval"];
+        let nothing = ["ray_reconstruction", "beer_rr", "rr_raw", "rr_rt_blend", "rt_ultra", "neural_rendering", "hdr", "sync_interval"];
         assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
         // (Reflex does something now, live: see `render::reflex`.)
         assert!(!hidden.contains(&"reflex"), "{hidden:?}");
