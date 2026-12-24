@@ -42,8 +42,9 @@
 //! are the projection-only ones (no title camera; the frame's planes and
 //! field of view are the caller's stated fallback). NVIDIA Reflex through
 //! NVAPI is deferred while this is in ([`super::reflex`]), so the two never
-//! fight; Streamline's own Reflex sleep and markers are not driven from
-//! the tick in this port.
+//! fight; instead the tick path there drives this module's Reflex sleep and
+//! markers ([`reflex_sleep`], [`reflex_marker`]) and gives it the mode
+//! ([`reflex_mode`]) while this is in.
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -52,7 +53,7 @@ pub(crate) mod abi;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use larp_game::settings::Target;
@@ -204,6 +205,8 @@ fn given() -> std::sync::MutexGuard<'static, Given> {
 /// (the title's and the generated), and its status.
 static SHOWN: AtomicU32 = AtomicU32::new(0);
 static STATUS: AtomicU32 = AtomicU32::new(0);
+/// Presents since the last state poll in [`presented`] (reset by [`resizing`]).
+static PRESENTED_COUNT: AtomicU64 = AtomicU64::new(0);
 
 macro_rules! once {
     ($level:ident, $($arg:tt)*) => {{
@@ -655,10 +658,10 @@ pub(crate) fn offered() -> Result<u32, String> {
 }
 
 // Reflex, for `super::reflex` while Streamline is in. The package routed
-// sleep, mode and markers through here; in Hustler the NVAPI side is
-// deferred while Skodar is in (see `super::reflex`), so these are kept for
-// the day the tick drives Streamline's Reflex directly and are not called
-// yet. `reflex_ready` is the one the deferral stands on.
+// sleep, mode and markers through here, and so does Hustler: the NVAPI side
+// is deferred while Skodar is in (see `super::reflex`), and the tick,
+// submission and present there drive these instead. `reflex_ready` is the
+// one the deferral stands on.
 
 /// Streamline's Reflex can take the renderer's sleep and markers.
 pub(crate) fn reflex_ready() -> bool {
@@ -667,7 +670,6 @@ pub(crate) fn reflex_ready() -> bool {
 
 /// The driver's low latency mode through Streamline: 0 off, 1 on, 2 on with
 /// boost. Streamline's result.
-#[allow(dead_code)]
 pub(crate) fn reflex_mode(mode: u32) -> i32 {
     let Some(f) = FUNCTIONS.get() else { return -1 };
     let options = abi::ReflexOptions {
@@ -692,7 +694,6 @@ fn token(frame: u64) -> Option<*mut abi::FrameToken> {
 }
 
 /// Reflex's sleep before the simulation of `frame`.
-#[allow(dead_code)]
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
     let (Some(f), Some(token)) = (FUNCTIONS.get(), token(frame)) else { return -1 };
     // SAFETY: thread-safe per `sl_reflex.h` for a live frame token.
@@ -701,7 +702,6 @@ pub(crate) fn reflex_sleep(frame: u64) -> i32 {
 
 /// A latency marker (`NV_LATENCY_MARKER_TYPE`, the same numbers as
 /// Streamline's `PCLMarker`) for `frame`.
-#[allow(dead_code)]
 pub(crate) fn reflex_marker(kind: u32, frame: u64) -> i32 {
     let (Some(f), Some(token)) = (FUNCTIONS.get(), token(frame)) else { return -1 };
     // SAFETY: thread-safe per `sl_pcl.h` for a live frame token.
@@ -1072,13 +1072,22 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline frame generation: a present failed");
 }
 
+/// How often [`presented`] asks Streamline for its state, in presents.
+const STATE_POLL_EVERY: u64 = 30;
+
 /// After the screen's present through Streamline's swap chain: what the
-/// driver showed for it, and a change of its status, for the log.
+/// driver showed for it, and a change of its status, for the log. Asked for
+/// only every [`STATE_POLL_EVERY`]th present (the first, and the first after
+/// a resize, included): this runs under the screen's lock
+/// ([`super::screen`]'s `show`), where a Streamline call every present stalls it.
 pub(crate) fn presented() {
     if !ready() || !given().on {
         return;
     }
     let Some(functions) = FUNCTIONS.get() else { return };
+    if PRESENTED_COUNT.fetch_add(1, Relaxed) % STATE_POLL_EVERY != 0 {
+        return;
+    }
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     // SAFETY: a structure to fill, no options.
@@ -1111,6 +1120,8 @@ pub(crate) fn resizing() {
     // again, so nothing still reads them.
     *COPIES.lock().unwrap_or_else(PoisonError::into_inner) = None;
     KEPT.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    // The next present asks Streamline for its state again ([`presented`]).
+    PRESENTED_COUNT.store(0, Relaxed);
     if !ready() {
         return;
     }
@@ -1152,10 +1163,17 @@ pub(crate) fn generating() -> u32 {
 // And a set given to Streamline is kept for [`KEPT_PRESENT_COUNT`] presents
 // ([`keep`]), on top of the screen's own flight retention of the title's
 // textures ([`super::screen`]'s `Air`, eight lists in the air), so its work
-// never reads a copy that has been freed.
+// never reads a copy that has been freed. The ring is as deep as that
+// keeping ([`COPY_SETS`] is [`KEPT_PRESENT_COUNT`]), so a set is not written
+// again until its keeping has run out — nothing but the depth gates its
+// reuse. Each set is depth and motion vectors at the render size plus the
+// HUD-less colour at the back buffer's size, so the depth is paid for in
+// VRAM, per set.
 
-/// Copies taken in turn, one a present ([`next_set`]).
-const COPY_SETS: usize = 4;
+/// Copies taken in turn, one a present ([`next_set`]): as many as a set is
+/// kept for ([`KEPT_PRESENT_COUNT`]), so none is written again inside that
+/// keeping.
+const COPY_SETS: usize = KEPT_PRESENT_COUNT;
 /// Presents a copy set is kept for after it was given to Streamline ([`keep`]).
 const KEPT_PRESENT_COUNT: usize = 8;
 
