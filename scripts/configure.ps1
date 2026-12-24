@@ -127,6 +127,56 @@ if (Test-Path $hustler) {
     Write-Output '  then copy hustler.exe and hustler_game.dll from target\release into bin\, and run configure.cmd again'
 }
 
+# VISE matches its profiles on the game image's size and COFF timestamp.
+# The generated larp.exe carries the game's timestamp, but pc-program's
+# extra sections make its image a few pages larger, so the stock profile
+# never matches it and VISE waits forever. When VISE profiles are present
+# and none matches this larp.exe, clone the game's profile keyed to the
+# generated image (same build and hooks; title code keeps its RVAs).
+Head 'VISE profile'
+$profilesDir = Join-Path $bin 'profiles'
+$larpExe = Join-Path $bin 'larp.exe'
+if ((Test-Path $profilesDir) -and (Test-Path $larpExe)) {
+    $stream = [IO.File]::OpenRead($larpExe)
+    try {
+        $header = New-Object byte[] 4096
+        $null = $stream.Read($header, 0, $header.Length)
+    } finally { $stream.Dispose() }
+    $peAt = [BitConverter]::ToUInt32($header, 0x3C)
+    $stamp = [BitConverter]::ToUInt32($header, $peAt + 8)
+    $size = [BitConverter]::ToUInt32($header, $peAt + 24 + 56)
+    $stampText = '0x{0:X8}' -f $stamp
+    $matching = $null
+    $profiles = @(Get-ChildItem $profilesDir -Filter '*.json')
+    $parsed = @{}
+    foreach ($file in $profiles) {
+        try { $parsed[$file.Name] = Get-Content $file.FullName -Raw | ConvertFrom-Json } catch { }
+        if ($parsed[$file.Name] -and $parsed[$file.Name].pe_image_size -eq $size -and $parsed[$file.Name].coff_timestamp -ieq $stampText) {
+            $matching = $file
+        }
+    }
+    $source = $profiles | Where-Object { $_.Name -eq '1.0.2.1.json' } | Select-Object -First 1
+    if (-not $source) {
+        $source = $profiles | Where-Object { $parsed[$_.Name].hooks } | Select-Object -First 1
+    }
+    if ($matching) {
+        Ok "VISE profile already matches this larp.exe ($($matching.Name))"
+    } elseif ($source) {
+        $profile = Get-Content $source.FullName -Raw | ConvertFrom-Json
+        $profile.executable = 'larp.exe'
+        $profile.pe_image_size = $size
+        $profile.coff_timestamp = $stampText
+        $profile.sha256 = (Get-FileHash $larpExe -Algorithm SHA256).Hash.ToLowerInvariant()
+        $clone = Join-Path $profilesDir 'hustler.json'
+        $profile | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $clone -Encoding utf8
+        Ok "added VISE profile for this larp.exe ($size bytes, $stampText) as hustler.json"
+    } else {
+        Skip 'no VISE profile to clone from'
+    }
+} else {
+    Skip 'no VISE profiles here (install VISE, then run configure.cmd again if it needs the clone)'
+}
+
 # Which series to remember for play.cmd: X on 16 GiB+ GPUs, S below (the
 # strongest GPU's memory; nvidia-smi where there is one, else X). Skipped
 # under automation; either way the choice is remembered in options.ini.
