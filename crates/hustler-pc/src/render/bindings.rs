@@ -36,7 +36,7 @@ const QUAD_MASK: u32 = FROM_US + 0x109;
 const ZERO: u32 = FROM_US + 0x10a;
 const RAW_SHIFTS: u32 = FROM_US + 0x10b;
 /// Stands for "every entry of the table" where the data names an entry whose word is taken as a place in the view heap.
-const EVERY_ENTRY: u32 = u32::MAX;
+pub(super) const EVERY_ENTRY: u32 = u32::MAX;
 
 /// A sampler in the program's own code, in the numbers of a static sampler of D3D12.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -237,7 +237,10 @@ impl Bindings {
             if word % 8 == 0 { Ok((byte(slot, "a table")?, word / 8)) } else { Err(format!("a half view at word {word} of a table")) }
         }))?;
         let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
-            if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
+            // ([`EVERY_ENTRY`]: of every view of that table that is not one of constants. A
+            // program written by hand names no entries, so the recorder gives every view of
+            // the table a word of its own; ported from LarpSandwich_Native's reader.)
+            Ok((byte(slot, "a table")?, entry))
         }))?;
         Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
     }
@@ -555,7 +558,6 @@ pub(crate) mod tests {
         refused(&|d| d.indexed = vec![[0; 5]], "chosen by a root constant");
         refused(&|d| d.flags = 2, "flags 0x2");
         refused(&|d| d.halves[0][1] = 9, "word 9 of a table");
-        refused(&|d| d.slot_views[0][1] = u32::MAX, "places the program works out");
         // A register and its entry belong together, in each direction.
         refused(&|d| d.roots[0].push(130), "with entries for [128, 129]");
         refused(&|d| d.cbvs.truncate(1), "with entries for [128]");
