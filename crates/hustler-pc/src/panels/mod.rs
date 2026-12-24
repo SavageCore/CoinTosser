@@ -23,7 +23,7 @@ use crate::{render, settings};
 use figures::Figures;
 use load::Load;
 use menu::{Act, Do, Is, Item, Leaf, Menu};
-use page::Page;
+use page::{How, Page, Side, TEXT, VALUE};
 
 /// A panel as it lies over a picture.
 pub(crate) struct Pane {
@@ -51,6 +51,32 @@ enum Event {
     Changed,
     /// A key went down while the menu is open; again and again as long as it is held.
     Key { vk: u8, again: bool },
+}
+
+/// Whether pipelines being made may show themselves over the picture
+/// (`LARP_SHADER_TOAST=off` turns it off, as in larp).
+fn shader_toast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_SHADER_TOAST") {
+        Ok(value) => !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+        Err(_) => true,
+    })
+}
+
+/// Whether the compiling banner shows: a batch worth showing (a handful
+/// made in play would only flash it), and the toast not turned off.
+fn banner_visible(waiting: u64) -> bool {
+    waiting >= 10 && shader_toast()
+}
+
+/// The compiling banner: what is being made, and how many are waiting.
+fn compiling_page(waiting: u64) -> Page {
+    let mut page = Page::wide(24.0);
+    let y = page.more(2.2);
+    page.words([0.9, y], [14.0, 2.2], "Compiling pipelines", How::of(TEXT).em(1.1));
+    page.words([24.0 - 0.9 - 6.0, y], [6.0, 2.2], waiting.to_string(), How::of(VALUE).at(Side::Right));
+    page.more(0.35);
+    page
 }
 
 /// The internal render size and the output size for the figures pages:
@@ -274,8 +300,12 @@ struct Panels {
     figures: u8,
     load: Option<Load>,
     next: Option<Instant>,
-    /// The panels as they were painted last: the menu, the figures.
-    painted: [Option<Arc<Pane>>; 2],
+    /// The panels as they were painted last: the menu, the figures, the
+    /// compiling banner.
+    painted: [Option<Arc<Pane>>; 3],
+    /// Pipelines waiting when the compiling banner was last painted; none:
+    /// it is not showing.
+    banner: Option<u64>,
     /// The size of the picture they were painted for.
     picture: [u32; 2],
     failed: bool,
@@ -294,7 +324,9 @@ impl Panels {
             } else if let Some(next) = self.next {
                 heard.recv_timeout(next.saturating_duration_since(Instant::now()))
             } else {
-                heard.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                // Poll: pipelines can start being made while nothing else
+                // asks for a turn, and the banner is how that is seen.
+                heard.recv_timeout(Self::FIGURES)
             };
             let event = match event {
                 Ok(event) => Some(event),
@@ -363,7 +395,15 @@ impl Panels {
             }
         }
         let figures_due = figures > 0 && (another || figures != self.figures || self.next.is_none_or(|next| now >= next));
-        if !menu_changed && !figures_due && figures == self.figures {
+        let waiting = render::pipelines_waiting();
+        let banner_now = banner_visible(waiting);
+        let banner_changed = match (self.banner, banner_now) {
+            (None, false) => false,
+            (Some(shown), true) => shown != waiting,
+            _ => true,
+        };
+        let banner_repaint = banner_changed || (another && banner_now);
+        if !menu_changed && !figures_due && figures == self.figures && !banner_repaint {
             return;
         }
         self.figures = figures;
@@ -393,6 +433,14 @@ impl Panels {
             let place = if settings::panel_left() { Place::Left } else { Place::Right };
             self.painted[1] = self.paint(&numbers.page(all), settings::panel_scale(), place);
         }
+        if banner_repaint {
+            self.banner = banner_now.then_some(waiting);
+            self.painted[2] = if banner_now {
+                self.paint(&compiling_page(waiting), settings::panel_scale(), Place::Top)
+            } else {
+                None
+            };
+        }
         let panes: Vec<_> = self.painted.iter().rev().flatten().cloned().collect();
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
@@ -410,6 +458,7 @@ impl Panels {
                 let margin = em.round() as u32;
                 let at = match place {
                     Place::Middle => free.map(|n| n / 2),
+                    Place::Top => [free[0] / 2, margin.min(free[1])],
                     Place::Left => free.map(|n| margin.min(n)),
                     Place::Right => [free[0].saturating_sub(margin), margin.min(free[1])],
                 };
@@ -428,6 +477,7 @@ impl Panels {
 #[derive(Clone, Copy)]
 enum Place {
     Middle,
+    Top,
     Left,
     Right,
 }
@@ -480,5 +530,13 @@ mod tests {
         assert_eq!(pads.read(0, at(900)), None);
         let stick = |left_x, left_y| Pads::buttons(&pad::PadState { left_x, left_y, buttons: pad::X, ..Default::default() });
         assert_eq!([stick(0.0, 0.9), stick(-0.7, 0.3), stick(0.5, -0.5)], [pad::X | pad::UP, pad::X | pad::LEFT, pad::X]);
+    }
+
+    #[test]
+    fn the_compiling_banner_shows_a_batch_worth_showing() {
+        assert!(!banner_visible(0) && !banner_visible(9));
+        assert!(banner_visible(10) && banner_visible(1234));
+        let text = compiling_page(1234).text().join("|");
+        assert!(text.contains("Compiling pipelines") && text.contains("1234"), "{text}");
     }
 }
