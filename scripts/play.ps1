@@ -1,0 +1,103 @@
+# Starts the game as it was set up (the folder and series remembered in
+# options.ini), running configure.ps1 first when the game is not set up
+# yet. Started by play.cmd; anything after it on the line goes to the game
+# (e.g. play.cmd -Intro keeps the intro video). While the game is already
+# running from this folder, a second play.cmd stops at once.
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $PSScriptRoot
+$bin = Join-Path $here 'bin'
+$ini = Join-Path $here 'options.ini'
+
+# The add-ons unlocked by default when options.ini says nothing: the
+# Ultimate Edition and the Vice City Pack, by their store ids.
+$OwnedDefault = '9PN4LLBR8RCH,9PLVSSH8849X'
+
+function Get-IniOption([string]$File, [string]$Key) {
+    if (-not (Test-Path -LiteralPath $File)) { return $null }
+    foreach ($line in Get-Content -LiteralPath $File) {
+        $t = ($line -replace '[;#].*$', '').Trim()
+        if ($t -match '^\s*([^=]+?)\s*=\s*(.+?)\s*$' -and $Matches[1].Trim() -eq $Key) {
+            return $Matches[2].Trim().Trim("`u{FEFF}")
+        }
+    }
+    return $null
+}
+
+function Read-Setup {
+    $gameDir = Get-IniOption $ini 'game_dir'
+    if (-not $gameDir -and (Test-Path -LiteralPath (Join-Path $here 'game-dir.txt'))) {
+        $gameDir = (Get-Content -LiteralPath (Join-Path $here 'game-dir.txt') -TotalCount 1).Trim()
+    }
+    $series = Get-IniOption $ini 'series'
+    $ok = $false
+    if ($gameDir) {
+        $ok = Test-Path -LiteralPath (Join-Path $gameDir 'game_scarlett_master.exe')
+    }
+    @{ GameDir = $gameDir; Series = $series; Ready = ($ok -and $series -in @('x', 's')) }
+}
+
+function Test-GameRunning {
+    # The title runs inside this folder's larp.exe.
+    $exe = Join-Path $bin 'larp.exe'
+    @(Get-Process larp -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }).Count -gt 0
+}
+
+# Double-launch guard, before any setup: a second play.cmd while the game
+# is already running from this folder just says so and stops.
+if (Test-GameRunning) {
+    Write-Host ''
+    Write-Host '  the game is already running: close it first, then start it again' -ForegroundColor Yellow
+    if (-not [Console]::IsInputRedirected) { Read-Host '  press Enter to close' }
+    exit 1
+}
+
+try {
+    $setup = Read-Setup
+    if (-not $setup.Ready) {
+        Write-Host '  setting the game up first (once) ...'
+        & (Join-Path $PSScriptRoot 'configure.ps1') -NoStart
+        $setup = Read-Setup
+    }
+    if (-not $setup.GameDir -or -not (Test-Path -LiteralPath (Join-Path $setup.GameDir 'game_scarlett_master.exe'))) {
+        throw 'no game folder set: run configure.cmd and point it at the game (game_scarlett_master.exe)'
+    }
+    $larp = Join-Path $bin 'larp.exe'
+    if (-not (Test-Path -LiteralPath $larp)) {
+        throw 'bin\larp.exe is not built yet: run configure.cmd first'
+    }
+    $series = if ($setup.Series) { $setup.Series } else { 'x' }
+    $owned = Get-IniOption $ini 'owned'
+    if (-not $owned) { $owned = $OwnedDefault }
+
+    # The launch: remembered folder and series; mods in bin\mods\ load.
+    $env:LARP_GAME_DIR = $setup.GameDir
+    $env:LARP_DATA_DIR = Join-Path $here 'data'
+    $env:LARP_CACHE_DIR = Join-Path $here 'cache'
+    $env:LARP_OWNED = $owned
+    $env:LARP_RESOLUTION = '2560x1440'
+    $env:LARP_PC_SCALE = '1'
+    $env:LARP_DISPLAY_MODE = 'borderless'
+    $env:LARP_FRAME_RATE = '120'
+    $env:LARP_DSTORAGE_CACHE_GB = '15'
+    if ($series -eq 's') { $env:LARP_CONSOLE = 'series-s' }
+
+    foreach ($dir in @('data', 'cache', 'logs')) {
+        $path = Join-Path $here $dir
+        if (-not (Test-Path $path)) { New-Item -ItemType Directory -Path $path | Out-Null }
+    }
+    Push-Location $here
+    try {
+        & $larp -skipToIIS @args 2>&1 | Tee-Object -FilePath (Join-Path $here 'logs\play.log')
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
+    }
+} catch {
+    Write-Host ''
+    Write-Host ("  could not start the game: " + $_.Exception.Message) -ForegroundColor Yellow
+    if ($_.Exception.Message -notlike '*already running*') {
+        Write-Host '  (run configure.cmd, pick the game folder and a Series, then try again)'
+    }
+    if (-not [Console]::IsInputRedirected) { Read-Host '  press Enter to close' }
+    exit 1
+}

@@ -6,15 +6,25 @@ Hustler stands on VODKA (skuza and its contributors) and larp; see "Where it com
 Changed in this copy (2026-12-23): folder paths of the author's PC were taken out of notes, comments and test code, and `shaders/` (the game's own
 shaders, rewritten; nothing that is compiled uses them) and `.github/` were left out. The program's code is as it was.
 
-**It does not run from this repository alone.** It needs your own copy of the game (Xbox Series build 1.0.2.1), and `render.pack` with `render.pipelines`,
-which hold the game's translated shaders. Those are game content, so they are not here, and nothing here makes them.
+**It does not run from this repository alone.** It needs your own copy of the game (Xbox Series build 1.0.2.1). Everything else is built or
+fetched on this machine, in this order:
 
 Build: `cargo build --release --locked -p hustler-game` (Rust 1.98.1, Visual C++ build tools). Put `hustler.exe` and `hustler_game.dll` from
-`target/release` in `bin\`, then `MAKE.cmd` makes `bin\larp.exe` from your own game, and `START.cmd` starts it.
-Also needed: Microsoft's `D3D12Core.dll`, version 1.620.2, as `bin\D3D12\D3D12Core.dll`. It is in the NuGet package `Microsoft.Direct3D.D3D12`
-(`build/native/bin/x64`).
+`target/release` in `bin\`.
 
-`MAKE.cmd` and `START.cmd` have not been tried from this repository yet; the source was checked to compile.
+Then run `play.cmd`. The first run sets everything up (run `configure.cmd` again whenever you want to redo it):
+
+1. It asks for the game folder with a native folder picker and remembers it in `options.ini` (and `game-dir.txt`, which `play.ps1` also reads).
+2. Setup fetches the runtimes into `bin\` — Microsoft's `D3D12Core.dll` (1.620.2, required) and NVIDIA's DLSS and Streamline runtimes for
+   those features — each by its own `scripts\get-*.ps1`, verified by hash into `bin\D3D12\`, `bin\dlss\` and `bin\streamline\`.
+3. It builds the shader pack from your game copy when `bin\render.pack` is missing: `cargo build --release -p pack-builder`, then
+   `target\release\pack-builder.exe "<game folder>" --out bin --pipelines bin\render.pipelines` scans the game and translates every shader
+   program on this machine (`--pipelines` copies the recorded pipeline listing beside it; without a listing the game compiles pipelines at
+   first use instead of before play).
+4. It makes `bin\larp.exe` from your game with `hustler.exe pc-program`, remembers the Series, and starts the game.
+
+`play.cmd` is the launch from then on; `configure.cmd` reruns the setup whenever you want to change the folder or re-fetch. The first start prepares about 100,000 graphics programs before the game begins; that takes a
+while once.
 
 Hustler makes a PC program of one title's Xbox Series executable, from a copy you supply. The title's own code runs as it is, since both machines
 have the same kind of processor. What it asked the console for is Windows code of ours: its renderer makes ordinary Direct3D 12 calls, and its
