@@ -45,10 +45,13 @@ jobs:
       - name: Build (${{ matrix.label }})
         run: |
           $ErrorActionPreference = 'Stop'
-          rustc -O tools/ci/rustc-cpu-wrapper.rs -o "$env:TEMP/rustc-cpu-wrapper.exe"
-          $env:RUSTC_WRAPPER = "$env:TEMP/rustc-cpu-wrapper.exe"
-          $env:HUSTLER_CPU = '${{ matrix.cpu }}'
+          # Dependencies (and every proc-macro/build script that runs on
+          # this Intel runner) stay generic; only our crates get the CPU
+          # flag, via cargo rustc scoped to each final target.
           cargo build --release --locked -p hustler-game -p pack-builder
+          cargo rustc --release --locked -p hustler-game --lib -- -C target-cpu=${{ matrix.cpu }}
+          cargo rustc --release --locked -p hustler-game --bin hustler -- -C target-cpu=${{ matrix.cpu }}
+          cargo rustc --release --locked -p pack-builder -- -C target-cpu=${{ matrix.cpu }}
 
       - name: Stage package
         run: |
