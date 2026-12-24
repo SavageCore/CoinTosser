@@ -695,6 +695,14 @@ fn translation(
     out
 }
 
+/// What the host binds for `host`, a program made of `container`, as it stands before the code in a pack.
+/// (Ported from LarpSandwich_Native's `larp-gpu`, whose `pack_piece` writes packs with it.)
+pub(crate) fn face(container: &[u8], quad: bool, host: &HostShader) -> Vec<u8> {
+    let mut bare = host.clone();
+    bare.dxil = Vec::new();
+    encode(&translation_key(container, if quad { Variant::Quad } else { Variant::Base }, Strips::default()), &bare)
+}
+
 /// For `native.pack`: the translation of `container` in `form`, and what of it the host binds for a native
 /// program in its place, as [`translation`] reads it back from there. Bound to this translator and its
 /// settings, as a cached translation is.

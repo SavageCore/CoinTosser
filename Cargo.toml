@@ -10,6 +10,11 @@ members = [
     "crates/hustler-*",
     "crates/larp-core",
     "crates/larp-deflate",
+    # The layer's replacement shaders (`shader_replace`), resurrected for `pack-builder` the same
+    # way: it compiles hand-written replacements for programs the translator refuses or walks
+    # in software, at pack-build time. Offline only; the game still runs the finished pack.
+    "crates/larp-gpu",
+    "crates/larp-pipeline",
     "crates/larp-formats",
     "crates/larp-game",
     "crates/larp-loader",
@@ -21,9 +26,7 @@ members = [
 # (`larp-shader` above is the exception: the offline translator `pack-builder` reuses).
 exclude = [
     "apps/larp",
-    "crates/larp-gpu",
     "crates/larp-hle",
-    "crates/larp-pipeline",
     "crates/larp-ultrawide",
 ]
 
@@ -44,6 +47,8 @@ larp-pe = { path = "crates/larp-pe" }
 larp-loader = { path = "crates/larp-loader" }
 larp-formats = { path = "crates/larp-formats" }
 larp-game = { path = "crates/larp-game" }
+larp-gpu = { path = "crates/larp-gpu" }
+larp-pipeline = { path = "crates/larp-pipeline" }
 larp-shader = { path = "crates/larp-shader" }
 larp-tracy = { path = "crates/larp-tracy" }
 larp-deflate = { path = "crates/larp-deflate" }

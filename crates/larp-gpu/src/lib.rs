@@ -128,6 +128,7 @@ mod renderopt;
 mod rt;
 mod sampler;
 mod native_pack;
+pub mod pack_piece;
 mod nativemem;
 mod nativedefer;
 pub mod shader_cache;
