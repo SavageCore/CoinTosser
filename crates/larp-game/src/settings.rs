@@ -108,6 +108,15 @@ pub enum Target {
     /// A console graphics preset, applied as a bundle by the runner when
     /// chosen: 0 off (no preset), 1 PS5 Pro, 2 Series X, 3 Series S.
     GraphicsPreset,
+    /// GTA+ membership reported active inside the title (built-in, from the
+    /// GTA+ Unlock mod, skuza-oss/vodka#582): 0 off, 1 on.
+    GtaPlusUnlock,
+    /// The Rockstar Account Linking Reward reported owned (built-in, from
+    /// the RSG Account mod, skuza-oss/vodka#582): 0 off, 1 on.
+    RsgAccountReward,
+    /// The pause menu's Exit Game item shown, ending the title (built-in,
+    /// from the Exit Game mod, skuza-oss/vodka#2857): 0 off, 1 on.
+    ExitGameMenu,
 }
 
 impl Target {
@@ -138,6 +147,7 @@ impl Target {
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
             Target::GraphicsPreset => Some("off"),
+            Target::GtaPlusUnlock | Target::RsgAccountReward | Target::ExitGameMenu => Some("on"),
         }
     }
 
@@ -172,7 +182,10 @@ impl Target {
             | Target::TrafficDensity
             | Target::PanelScale
             | Target::PanelSide
-            | Target::GraphicsPreset => false,
+            | Target::GraphicsPreset
+            | Target::GtaPlusUnlock
+            | Target::RsgAccountReward
+            | Target::ExitGameMenu => false,
         }
     }
 }
@@ -911,6 +924,36 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_HUD_SIDE"),
     },
+    Setting {
+        key: "gta_plus_unlock",
+        page: Page::Picture,
+        label: "GTA+ unlock",
+        about: "Reports an active GTA+ membership inside the title. Built in; no mod DLL needed.",
+        target: Target::GtaPlusUnlock,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_GTA_PLUS"),
+    },
+    Setting {
+        key: "rsg_account_reward",
+        page: Page::Picture,
+        label: "Rockstar account reward",
+        about: "Reports the Rockstar Account Linking Reward as owned. Built in; no mod DLL needed.",
+        target: Target::RsgAccountReward,
+        choices: SWITCH,
+        when: When::Start("the title's reward code is patched for it once, before it runs"),
+        env: Some("LARP_RSG_ACCOUNT"),
+    },
+    Setting {
+        key: "exit_game_menu",
+        page: Page::Picture,
+        label: "Exit Game in pause menu",
+        about: "Shows the pause menu's Exit Game item; choosing it ends the title. Built in; no mod DLL needed.",
+        target: Target::ExitGameMenu,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_EXIT_GAME"),
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -1183,6 +1226,27 @@ mod tests {
             assert_eq!(matches!(s.when, When::Start(_)), key == "aim_vignette", "{key}");
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+        }
+    }
+
+    #[test]
+    fn the_built_in_unlocks_are_on_unless_asked_off() {
+        for (key, target, env, at_start) in [
+            ("gta_plus_unlock", Target::GtaPlusUnlock, "LARP_GTA_PLUS", false),
+            ("rsg_account_reward", Target::RsgAccountReward, "LARP_RSG_ACCOUNT", true),
+            ("exit_game_menu", Target::ExitGameMenu, "LARP_EXIT_GAME", false),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key}"));
+            assert_eq!(def.page, Page::Picture, "{key}");
+            assert_eq!(def.target, target, "{key}");
+            assert_eq!(def.choices, SWITCH, "{key}");
+            assert_eq!(def.target.layer_default(), Some("on"), "{key}");
+            assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
+            // (The account reward is patched into the title's code once, before it runs;
+            // the other two are hooks that ask this switch as they run.)
+            assert_eq!(matches!(def.when, When::Start(_)), at_start, "{key}");
+            assert_eq!(def.env, Some(env), "{key}");
+            assert!(lines(def.about, 74) <= 2, "{key}: {}", def.about);
         }
     }
 }

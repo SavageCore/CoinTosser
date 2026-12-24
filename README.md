@@ -80,10 +80,12 @@ taken — binaries do not belong in git):
   `options.ini`, per-runtime fetchers in `scripts\get-*.ps1`, pack build, `pc-program` make,
   Series choice) and launches directly after; the Ultimate Edition and Vice City Pack are
   unlocked by default, and configure clones the VISE profile keyed to the generated `larp.exe`
-  so VISE attaches.
+  so VISE attaches. The GTA+ unlock, the Rockstar account reward and the pause menu's Exit
+  Game item are built into Hustler itself (`gta_plus_unlock`, `rsg_account_reward`,
+  `exit_game_menu`, on by default in F10); no mod DLLs are shipped for them.
 - **Release CI** — a tag on `dev` builds and publishes per-CPU zips (GitHub; `avx2`, `zen4`,
-  `zen5`) with the included mods (Exit Game, GTA+ Unlock, RSG Account, Quicksave) fetched from
-  their latest releases and hash-verified; no supplied pack and no NVIDIA binaries in git.
+  `zen5`). Quicksave is the only bundled mod, fetched from its latest release and hash-verified;
+  no supplied pack and no NVIDIA binaries in git.
 
 VISE note: the generated `larp.exe` carries the game's COFF timestamp, but `pc-program`'s extra
 sections make its image 24 KiB larger than the game's, and VISE's stock profile matches on size +

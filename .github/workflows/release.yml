@@ -92,14 +92,11 @@ jobs:
             Write-Host "verified $File ($Repo $($rel.tag_name))"
             $to
           }
-          foreach ($dll in @(
-            @{ Repo = 'larp-exit-game'; File = 'larp_exit_game.dll' },
-            @{ Repo = 'larp-gta-plus-unlock'; File = 'gta_plus_unlock.dll' },
-            @{ Repo = 'larp-rsg-account'; File = 'rsg_account.dll' }
-          )) {
-            $downloaded = Save-Checked $dll.Repo $dll.File
-            Copy-Item $downloaded "$mods/$($dll.File)"
-          }
+          # Quicksave is the only bundled mod now: the GTA+ unlock, the Rockstar
+          # account reward and Exit Game are built into Hustler itself
+          # (engine::gta_plus, engine::rsg_account, engine::exit_game), on by
+          # default and turned off from F10 (gta_plus_unlock,
+          # rsg_account_reward, exit_game_menu in settings.ini).
           # Quicksave ships a zip (dll + ini); its sidecar covers the zip itself.
           $qs = Get-Latest 'larp-quicksave'
           $zipAsset = $qs.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1

@@ -10,11 +10,14 @@ use larp_game::hooks::{Function, Hooks};
 pub mod budget;
 pub mod crowds;
 pub mod effects;
+pub mod exit_game;
 pub mod first_person;
+pub mod gta_plus;
 pub(crate) mod jobs;
 pub(crate) mod order;
 pub mod rain;
 mod rain_range;
+pub mod rsg_account;
 mod ranges;
 pub(crate) mod reflections;
 mod small;
@@ -86,6 +89,13 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         view_angle::install(base)?;
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
+        // (The built-in unlocks and Exit Game. Optional and on unless asked off in
+        // the settings: each steps aside for its standalone mod when that mod,
+        // loaded from bin\mods first, has already done the same change, and none
+        // of them stops the start when this build's code is not as expected.)
+        gta_plus::install(base)?;
+        rsg_account::install(base)?;
+        exit_game::install(base)?;
     }
     // (These two only if they are asked for: `LARP_WEATHER_FIX=1`, `LARP_RAIN_FIX=1` or the setting.)
     weather::install(base);
