@@ -86,7 +86,8 @@ if ($SkipDownloads) {
         @{ Name = 'Direct3D 12 (Agility SDK)'; Script = 'get-d3d12.ps1'; To = 'D3D12' },
         @{ Name = 'SDL3 gamepad input'; Script = 'get-sdl3.ps1'; To = '.' },
         @{ Name = 'NVIDIA DLSS'; Script = 'get-nvidia-dlss.ps1'; To = 'dlss' },
-        @{ Name = 'NVIDIA Streamline'; Script = 'get-streamline.ps1'; To = 'streamline' }
+        @{ Name = 'NVIDIA Streamline'; Script = 'get-streamline.ps1'; To = 'streamline' },
+        @{ Name = 'XeSS frame generation runtime'; Script = 'get-xess.ps1'; To = 'xess' }
     )
     foreach ($step in $steps) {
         Head $step.Name

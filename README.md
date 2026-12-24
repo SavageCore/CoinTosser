@@ -15,8 +15,8 @@ Build: `cargo build --release --locked -p hustler-game` (Rust 1.98.1, Visual C++
 Then run `play.cmd`. The first run sets everything up (run `configure.cmd` again whenever you want to redo it):
 
 1. It asks for the game folder with a native folder picker and remembers it in `options.ini` (and `game-dir.txt`, which `play.ps1` also reads).
-2. Setup fetches the runtimes into `bin\` — Microsoft's `D3D12Core.dll` (1.620.2, required) and NVIDIA's DLSS and Streamline runtimes for
-   those features — each by its own `scripts\get-*.ps1`, verified by hash into `bin\D3D12\`, `bin\dlss\` and `bin\streamline\`.
+2. Setup fetches the runtimes into `bin\` — Microsoft's `D3D12Core.dll` (1.620.2, required), NVIDIA's DLSS and Streamline runtimes, SDL3 and Intel's XeSS frame-generation runtime for
+   those features — each by its own `scripts\get-*.ps1`, verified by hash into `bin\D3D12\`, `bin\dlss\`, `bin\streamline\`, `bin\` (SDL3) and `bin\xess\`.
 3. It builds the shader pack from your game copy when `bin\render.pack` is missing: `cargo build --release -p pack-builder`, then
    `target\release\pack-builder.exe "<game folder>" --out bin --pipelines bin\render.pipelines` scans the game and translates every shader
    program on this machine (`--pipelines` copies the recorded pipeline listing beside it; without a listing the game compiles pipelines at
