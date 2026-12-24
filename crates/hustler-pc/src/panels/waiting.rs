@@ -1,5 +1,6 @@
 //! What the player sees while something takes minutes before the game's own window is there (docs/PC_RENDER.md, "Pipelines before play"): what is being
-//! done, how far it is, how long that takes, and a button to go on without waiting.
+//! done, how far it is, how long that takes, and a button to quit. There is no going on early: the game begins when everything is compiled, and
+//! quitting keeps what is prepared for the next start.
 //!
 //! It is a small window of its own, painted like a panel and with a thread of its own, so that it answers while the rest works. It stays until the
 //! game's window is in front. If it went before that, Windows would hand the foreground to another program, and the game would begin behind that one.
@@ -16,7 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN, VK_SPACE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::page::{ACCENT, CHOSEN, EDGE, How, LINE, Page, QUIET, Side, TEXT};
@@ -27,9 +28,7 @@ use super::paint::{Canvas, paint};
 #[repr(u8)]
 pub(crate) enum Wish {
     Wait,
-    /// To play now.
-    GoOn,
-    /// Not to play at all: the window was closed.
+    /// Not to play at all: the window was closed, or Quit was pressed.
     End,
 }
 
@@ -112,8 +111,7 @@ pub(crate) fn at(part: f32, left: Option<Duration>) {
 
 pub(crate) fn wish() -> Wish {
     match WISH.load(Acquire) {
-        1 => Wish::GoOn,
-        2 => Wish::End,
+        1 => Wish::End,
         _ => Wish::Wait,
     }
 }
@@ -182,8 +180,8 @@ fn page(now: &Now, over: Spot) -> Page {
     if over != Spot::Button {
         page.fill([x + 0.07, y + 0.07], [w - 0.14, h - 0.14], CHOSEN);
     }
-    page.words([x, y], [w, h], "Play now", How::of(TEXT).bold().at(Side::Middle));
-    let then = "The game may stutter where it is new to you. The rest is prepared at the next start.";
+    page.words([x, y], [w, h], "Quit", How::of(TEXT).bold().at(Side::Middle));
+    let then = "Quitting keeps what is already prepared. The next start goes on there.";
     page.words([x + w + 1.2, y - 0.1], [ROOM - w - 1.2, h + 0.3], then, How::of(QUIET).em(0.88).wrap());
     page
 }
@@ -286,7 +284,6 @@ fn wants(what: Wish) {
 }
 
 extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    const STILL_DOWN: isize = 1 << 30;
     let place = |lparam: LPARAM| POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) };
     let on = |at: POINT| spot([at.x as f32, at.y as f32], em(window), now().0.begins);
     match message {
@@ -322,13 +319,17 @@ extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam:
         WM_LBUTTONUP => {
             let was = DOWN.swap(Spot::None as u8, Release);
             match on(place(lparam)) {
-                Spot::Button if was == Spot::Button as u8 => wants(Wish::GoOn),
+                // (The button is Quit, as the cross is: the same going away as `WM_CLOSE` above.)
+                Spot::Button if was == Spot::Button as u8 => {
+                    wants(Wish::End);
+                    // SAFETY: this thread's window.
+                    unsafe { ShowWindow(window, SW_HIDE) };
+                }
                 // SAFETY: a message for this thread's window.
                 Spot::Close if was == Spot::Close as u8 => _ = unsafe { PostMessageW(window, WM_CLOSE, 0, 0) },
                 _ => {}
             }
         }
-        WM_KEYDOWN if lparam & STILL_DOWN == 0 && [VK_RETURN, VK_SPACE].contains(&(wparam as u16)) && !now().0.begins => wants(Wish::GoOn),
         WM_DPICHANGED if lparam != 0 => {
             // SAFETY: Windows sends the place it proposes along.
             let r = unsafe { *(lparam as *const RECT) };
@@ -350,14 +351,16 @@ mod tests {
     fn it_says_how_far_it_is_and_how_long_it_takes() {
         let is = Now { part: 0.439, left: Some(Duration::from_secs(341)), begins: false };
         let text = page(&is, Spot::None).text().join("|");
-        for part in ["43 %", "about 6 minutes left", "Play now"] {
+        for part in ["43 %", "about 6 minutes left", "Quit"] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        // (There is no going on early.)
+        assert!(!text.contains("Play now"), "{text}");
         let long = |s| how_long(Some(Duration::from_secs(s)));
         assert_eq!([long(0), long(59), long(60), long(61)], ["less than a minute left", "less than a minute left", "about 1 minute left", "about 2 minutes left"]);
         // Nothing to press when the game starts, and everything is done.
         let text = page(&Now { begins: true, ..is }, Spot::None).text().join("|");
-        assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains('%'), "{text}");
+        assert!(text.contains("is starting") && !text.contains("Play now") && !text.contains("Quit") && !text.contains('%'), "{text}");
         assert!(page(&Now::default(), Spot::None).text().contains(&"0 %"));
     }
 
@@ -372,6 +375,7 @@ mod tests {
     /// written into that file, to be looked at.)
     #[test]
     fn the_window_hears_what_is_pressed_and_goes_when_it_is_told_to() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE};
         assert!(open());
         let window = WINDOW.load(Acquire) as HWND;
         assert!(!window.is_null() && wish() == Wish::Wait);
@@ -391,10 +395,12 @@ mod tests {
         assert_eq!(wish(), Wish::Wait);
         send(WM_LBUTTONDOWN, 0, middle(BUTTON));
         send(WM_LBUTTONUP, 0, middle(BUTTON));
-        assert_eq!(wish(), Wish::GoOn);
+        // (The button is Quit, not a way to begin early.)
+        assert_eq!(wish(), Wish::End);
         wants(Wish::Wait);
-        // A key that was down before the window came is not for it.
-        send(WM_KEYDOWN, usize::from(VK_RETURN), 1 << 30);
+        // No key begins the game early, whether freshly pressed or already down.
+        send(WM_KEYDOWN, usize::from(VK_RETURN), 0);
+        send(WM_KEYDOWN, usize::from(VK_SPACE), 1 << 30);
         assert_eq!(wish(), Wish::Wait);
         send(WM_CLOSE, 0, 0);
         assert_eq!(wish(), Wish::End);

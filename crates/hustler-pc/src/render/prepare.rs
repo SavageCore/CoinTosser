@@ -2,8 +2,8 @@
 //!
 //! What the driver makes of a pipeline is of use to that driver alone. So in a first start, with a new driver or with new programs, the game would
 //! stand still at every first sight of something, for hours of play. As other games of the PC do, the start then has everything compiled that the
-//! engine is known to create, and shows how far that is ([`waiting`]). Whoever does not want to wait goes on at once, and the next start goes on where
-//! this one stopped.
+//! engine is known to create, and shows how far that is ([`waiting`]). The game does not begin until the other process says that everything is
+//! compiled; whoever does not want to wait quits here, and the next start goes on where this one stopped.
 //!
 //! A process of its own does it ([`compile_everything`]), so that what the compiler takes and leaves behind is not the game's. It is this program once
 //! more, from the same place: half of what is compiled Windows keeps for the program's path alone ([`driver`]), and says nowhere for what, so that is written
@@ -61,7 +61,7 @@ const REST: u32 = 6;
 /// How often each process looks at what the other says, and how often the log says how far it is.
 const LOOK: Duration = Duration::from_millis(50);
 const SAID: Duration = Duration::from_secs(10);
-/// How long the other process has to end what it has begun when nobody wants to wait any more. (A few pipelines take the driver seconds.)
+/// How long the other process has to end what it has begun when the player has quit. (A few pipelines take the driver seconds.)
 const PATIENCE: Duration = Duration::from_secs(12);
 /// How long the driver's own threads are waited for at the end.
 const BETTERED: Duration = Duration::from_secs(30);
@@ -142,7 +142,7 @@ struct Far {
 struct Sheet {
     /// [`Far`], in its order.
     far: [AtomicU32; 5],
-    /// The game wants to begin now.
+    /// The player quit: what is begun is ended, and no more is begun.
     stop: AtomicU32,
     /// Everything is kept that can be.
     whole: AtomicU32,
@@ -248,8 +248,9 @@ impl Drop for Shared {
 
 // ---- The game's side ---------------------------------------------------------------------------------------------------------------------
 
-/// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. Whatever comes of it, the game can
-/// begin behind this; what is not kept is compiled when it is first drawn with.
+/// Before the game begins: has everything compiled that is missing for this card, its driver and these programs. The game begins when the other
+/// process says everything is compiled, or when that process fails, hangs or cannot write what it made; quitting in the window ends the game instead,
+/// and what is not kept then is compiled when it is first drawn with.
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
     let Some(folder) = folder(places) else { return };
     // (Why there is no card to name is said where what is kept is opened.)
@@ -285,10 +286,10 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         }
         waiting::at(far.done as f32 / far.work.max(1) as f32, speed.left(Instant::now(), far));
         let wish = waiting::wish();
-        // (What the other process has begun may take some more seconds.)
+        // (There is no going on early: only quitting stops the other process, and that ends the game below. What it has begun may take some more
+        // seconds to end.)
         match wish {
             Wish::Wait => {}
-            Wish::GoOn => waiting::begins(),
             Wish::End => waiting::over(),
         }
         wish == Wish::Wait
@@ -305,7 +306,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
             }
         }
         Ok(_) if missing == 0 => {
-            tracing::info!("PC renderer: {looked} pipelines were looked at in {minutes:.1} minutes, and nobody waited for the rest; the next start looks again");
+            tracing::info!("PC renderer: {looked} pipelines were looked at in {minutes:.1} minutes, and it stopped before the rest; the next start looks again");
         }
         Ok(_) => {
             let part = f64::from(done) / f64::from(work.max(1)) * 100.0;
@@ -317,7 +318,7 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         Err(why) => tracing::warn!(why, "PC renderer: pipelines are not compiled before play"),
     }
     if shown && waiting::wish() == Wish::End {
-        tracing::info!("the player closed the window before the game had begun");
+        tracing::info!("the player quit before the game had begun");
         gone(0);
     }
     // (It goes when the game's own window is there.)
