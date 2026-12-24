@@ -251,6 +251,10 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
+    // (Skodar, where it was asked for at the start: Streamline goes in before
+    // any device is made, or it cannot hook the device and swap chain at
+    // all. Failing soft, it leaves this run as it would be without it.)
+    super::skodar::init();
     let mut refused = Vec::new();
     for (card, said) in cards()? {
         let name = String::from_utf16_lossy(&said.Description).trim_end_matches('\0').to_owned();
@@ -275,18 +279,25 @@ pub(super) fn make() -> Result<(), String> {
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)
         let samplers = sampler_places::take(&device)?;
-        // SAFETY: plain creations and queries.
-        let (graphics, driver) = unsafe {
-            let graphics: ID3D12CommandQueue = device
-                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
-                .map_err(err("the queue for graphics"))?;
-            (graphics, card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) as u64)
+        // (With Skodar in, the graphics queue is made through Streamline's
+        // proxy of the device and the native queue behind it is ours to
+        // submit on; without it, or where a proxy was refused, as before.)
+        let graphics = match super::skodar::device_made(&device) {
+            Some(queue) => queue,
+            None => {
+                // SAFETY: a plain creation.
+                unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }
+                    .map_err(err("the queue for graphics"))?
+            }
         };
+        // SAFETY: a plain query.
+        let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0) } as u64;
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
         let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         // (NVIDIA Reflex, once the device it is given to is there: where the player wants it
-        // and the driver has it, and quietly where it has not.)
+        // and the driver has it, and quietly where it has not. With Skodar's Streamline in
+        // it defers to Streamline instead: see `super::reflex`.)
         super::reflex::arm();
         return Ok(());
     }

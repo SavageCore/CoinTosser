@@ -314,7 +314,13 @@ fn idle(of: &Setting) -> bool {
     use Target::*;
     let later = [FrameWarp, Sharpening, Sharpener, RayReconstruction, NeuralRendering, NeuralRenderingScale];
     // (The engine makes all its pictures anew for `scaling_mode`, in the sizes they had: its own upscaler has the say, see `crate::scale`.)
-    later.contains(&of.target) || matches!(of.target, FrameGeneration | FrameGenerator | Hdr) || ["sync_interval", "scaling_mode"].contains(&of.key)
+    // (`frame_generation`/`frame_generator` do something now: with
+    // `frame_generator = skodar` Streamline's frame generation runs over
+    // DLSS's depth and motion vectors, at the count `frame_generation`
+    // asks for, read at every present (`render::skodar`). Choosing Skodar
+    // while the game runs is kept for the next start, as Streamline has
+    // to be in before the device is made; see `choose`.)
+    later.contains(&of.target) || matches!(of.target, Hdr) || ["sync_interval", "scaling_mode"].contains(&of.key)
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -349,6 +355,13 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     o.pick = pick;
     let def = o.def;
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
+    if def.target == Target::FrameGenerator
+        && pick.is_some_and(|i| def.choices[i].value == crate::render::skodar::GENERATOR_SKODAR)
+    {
+        tracing::info!(
+            "settings: frame_generator = skodar: Streamline must go in before the graphics device is made, so this takes effect at the next start"
+        );
+    }
     tell(o);
     if def.target.in_block() && !matches!(def.when, When::Start(_)) {
         s.changed.push(def.key);
@@ -694,7 +707,9 @@ mod tests {
     fn the_log_names_what_cannot_be_done_yet() {
         let text = "reflex = on\nhdr = off\ndepth_of_field = off\nvignette = on\naim_vignette = off\nframe_generation = 2x\nframe_generator = dlss\nray_reconstruction = off\nframe_rate = 60\npanel_scale = 100%\n";
         let missing: Vec<_> = opts(text).iter().filter(|o| o.value().is_some() && idle(o.def)).map(|o| o.def.key).collect();
-        let mut want = vec!["hdr", "frame_generation", "frame_generator", "ray_reconstruction"];
+        // (`frame_generation`/`frame_generator` are not missing any more:
+        // Skodar's Streamline frame generation takes them, see `idle`.)
+        let mut want = vec!["hdr", "ray_reconstruction"];
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
     }
@@ -832,10 +847,13 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let nothing = ["ray_reconstruction", "neural_rendering", "frame_generation", "hdr", "sync_interval"];
+        let nothing = ["ray_reconstruction", "neural_rendering", "hdr", "sync_interval"];
         assert!(nothing.iter().all(|key| hidden.contains(key)) && !hidden.contains(&"dark_edges"), "{hidden:?}");
         // (Reflex does something now, live: see `render::reflex`.)
         assert!(!hidden.contains(&"reflex"), "{hidden:?}");
+        // (Frame generation does something now, with Skodar: see `idle`.)
+        assert!(!hidden.contains(&"frame_generation") && !hidden.contains(&"frame_generator"), "{hidden:?}");
+        assert_eq!(setting("frame_generator").choices.last().map(|c| (c.text, c.value)), Some(("skodar", crate::render::skodar::GENERATOR_SKODAR)));
         // (The upscaler and its mode do something now.)
         assert!(!hidden.contains(&"upscaler") && !hidden.contains(&"upscaler_mode"), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());

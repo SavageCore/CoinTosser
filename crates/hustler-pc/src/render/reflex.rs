@@ -38,6 +38,13 @@
 //! runs without Reflex: that is logged once and everything here goes quiet. A mode chosen
 //! while the game runs is given to the driver at once where the device is there (the sleep
 //! mode can be re-set); before that it waits for [`arm`].
+//!
+//! With Skodar's Streamline frame generation in ([`super::skodar`]), NVAPI Reflex never
+//! loads: Streamline owns pacing at the swap chain, and the two would fight over the same
+//! sleep. [`arm`] and [`set_value`] then only say so once (the mode asked for is still
+//! remembered in `WANTED`) and everything here stays quiet, as while the mode is off.
+//! Streamline's own Reflex sleep and markers are not driven from the tick in this port
+//! (see `super::skodar`).
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Relaxed}};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -210,23 +217,50 @@ fn api() -> Option<&'static Api> {
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
+/// Said once, of Skodar's Streamline owning pacing instead.
+static SAID_SKODAR: AtomicBool = AtomicBool::new(false);
+
+/// With Skodar's Streamline in, NVAPI Reflex is deferred: said once here, and
+/// true. Streamline is in once its feature functions are fetched at the
+/// device ([`super::skodar::device_made`]), which is before [`arm`] is called
+/// from there; before the device, this is false and the mode waits.
+fn skodar_deferred() -> bool {
+    if !super::skodar::reflex_ready() {
+        return false;
+    }
+    if !SAID_SKODAR.swap(true, Relaxed) {
+        tracing::info!("Reflex: Skodar (Streamline) is in, so Streamline owns pacing; NVAPI Reflex is deferred and not loaded");
+    }
+    true
+}
+
 /// Asks for the mode `value` says (see [`Mode`]), from any thread at any time. Where the
 /// card's device is there the driver hears of it at once; before that [`arm`] gives it.
+/// With Skodar in, the mode is remembered and NVAPI is not touched (see the module's).
 pub(crate) fn set_value(value: Option<f64>) {
     let mode = Mode::from_value(value);
     WANTED.store(mode as u8, Relaxed);
+    if skodar_deferred() {
+        return;
+    }
     apply(mode);
 }
 
 /// The card's device is made: give the mode asked for to the driver, once. Only called from
-/// there, where a device is sure to be.
+/// there, where a device is sure to be. With Skodar in, deferred instead (see the module's).
 pub(crate) fn arm() {
+    if skodar_deferred() {
+        return;
+    }
     apply(wanted());
 }
 
 /// Gives `mode` to the driver, as far as what is there allows. Nothing here may fail the game:
 /// a driver without NVAPI, or one that refuses a call, leaves Reflex off.
 fn apply(mode: Mode) {
+    if skodar_deferred() {
+        return;
+    }
     let _held = APPLY.lock().unwrap_or_else(PoisonError::into_inner);
     if !mode.on() {
         // (Off is given only where NVAPI was loaded for an on: it is not loaded for an off.)
