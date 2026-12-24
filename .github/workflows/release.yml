@@ -10,8 +10,18 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: avx2
+            cpu: x86-64-v3
+          - label: zen4
+            cpu: znver4
+          - label: zen5
+            cpu: znver5
     defaults:
       run:
         shell: pwsh
@@ -26,12 +36,19 @@ jobs:
           git merge-base --is-ancestor HEAD FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { throw "tag $env:GITHUB_REF_NAME is not on dev; releases are cut from dev" }
 
-      # rust-toolchain.toml pins the toolchain; this action honours it.
+      # Pinned to match rust-toolchain.toml.
       - name: Rust
         uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.98.1"
 
-      - name: Build
-        run: cargo build --release --locked -p hustler-game -p pack-builder
+      - name: Build (${{ matrix.label }})
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc -O tools/ci/rustc-cpu-wrapper.rs -o "$env:TEMP/rustc-cpu-wrapper.exe"
+          $env:RUSTC_WRAPPER = "$env:TEMP/rustc-cpu-wrapper.exe"
+          $env:HUSTLER_CPU = '${{ matrix.cpu }}'
+          cargo build --release --locked -p hustler-game -p pack-builder
 
       - name: Stage package
         run: |
@@ -72,7 +89,7 @@ jobs:
             $want = ((Get-Content $sideFile -Raw).Trim() -split '\s+')[0]
             $got = (Get-FileHash $to -Algorithm SHA256).Hash
             if ($got -ine $want) { throw "$File hash mismatch: want $want, got $got" }
-            Write-Output "verified $File ($Repo $($rel.tag_name))"
+            Write-Host "verified $File ($Repo $($rel.tag_name))"
             $to
           }
           foreach ($dll in @(
@@ -99,7 +116,7 @@ jobs:
 
       - name: Zip package
         run: |
-          $zip = "dist/Hustler-$env:GITHUB_REF_NAME-windows-x64.zip"
+          $zip = "dist/Hustler-$env:GITHUB_REF_NAME-${{ matrix.label }}-windows-x64.zip"
           Compress-Archive -Path 'dist/stage/*' -DestinationPath $zip -Force
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $(Split-Path $zip -Leaf)" | Set-Content "$zip.sha256" -Encoding ascii -NoNewline
@@ -108,22 +125,38 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Hustler-${{ github.ref_name }}-windows-x64
+          name: Hustler-${{ github.ref_name }}-${{ matrix.label }}-windows-x64
           path: dist/Hustler-*.zip*
 
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Hustler-*-windows-x64
+          path: dist
+          merge-multiple: true
+
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = "dist/Hustler-$env:GITHUB_REF_NAME-windows-x64.zip"
-          $sidecar = "$zip.sha256"
+          $files = @(Get-ChildItem dist -File | Select-Object -ExpandProperty FullName)
+          if (-not $files) { throw 'no package artifacts downloaded' }
           $existing = gh release view $env:GITHUB_REF_NAME --json tagName 2>$null
           if ($existing) {
-            gh release upload $env:GITHUB_REF_NAME $zip $sidecar --clobber
+            gh release upload $env:GITHUB_REF_NAME @files --clobber
             gh release edit $env:GITHUB_REF_NAME --title "Hustler $env:GITHUB_REF_NAME" --notes-file release-body.md
           } else {
-            gh release create $env:GITHUB_REF_NAME $zip $sidecar --title "Hustler $env:GITHUB_REF_NAME" --notes-file release-body.md --verify-tag
+            gh release create $env:GITHUB_REF_NAME @files --title "Hustler $env:GITHUB_REF_NAME" --notes-file release-body.md --verify-tag
           }
           if ($LASTEXITCODE -ne 0) { throw "gh release failed (exit $LASTEXITCODE)" }
