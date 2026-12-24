@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use larp_core::patience::Patience;
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, TITLE_SIZES, Target, When, size, size_of, title_lists};
+use larp_game::settings::{BLOCK_SIZE, Kind, Page, SETTINGS, ScreenEffect, Setting, TITLE_SIZES, Target, When, size, size_of, title_lists};
 
 use crate::engine;
 
@@ -257,8 +257,272 @@ fn tell(o: &Opt) {
              (every ray unless reflection_rays = game), and Super Resolution is unchanged where Ray \
              Reconstruction is unavailable"
         ),
+        Target::GraphicsPreset => match value {
+            Some(1.0) => apply_preset("ps5-pro"),
+            Some(2.0) => apply_preset("series-x"),
+            Some(3.0) => apply_preset("series-s"),
+            _ => {}
+        },
         _ => {}
     }
+}
+
+// ---- Console graphics presets -----------------------------------------------------------------------------------------------------------
+//
+// Ported from LarpSandwich_Native's built-in "PS5 Pro", "Series X" and "Series S" presets
+// (launcher/LarpSandwich-Launcher.ps1, $GfxPresets). Their launcher fields map to the engine settings the
+// launcher itself writes into settings.ini (Sync-TitleSettingsIni), which is the mapping used below:
+//   GfxBvh -> bvh_quality, GfxDecals -> decal_quality, GfxDirShadows -> directional_shadow_quality,
+//   GfxGi -> global_illumination_quality, GfxGrassLod -> grass_lod, GfxGrassShadows -> shadow_grass_shadows,
+//   GfxImposters -> imposter_quality, GfxLighting -> lighting_quality, GfxLocalShadows -> local_shadow_quality,
+//   GfxLodScale -> lod_scale, GfxMirrors -> mirror_quality, GfxParticles -> particle_quality,
+//   GfxPartShadows -> shadow_particle_shadows, GfxPom -> pom_quality, GfxReflections -> reflection_quality,
+//   GfxRtDirShadows -> rt_directional_shadows, GfxRtLocalShadows -> rt_local_shadows,
+//   GfxRtLodLights -> rt_lod_light_shadows (their PlainRows), GfxSoftShadows -> shadow_soft_shadows,
+//   GfxSss -> subsurface_scatter_quality, GfxTessellation -> tessellation, GfxTexStreaming -> texture_streaming_quality,
+//   GfxTrees -> tree_quality, GfxTreeTess -> tree_tessellation_enabled, GfxVolumetrics -> volumetrics_quality,
+//   GfxWaterQuality -> water_quality, GfxWaterTess -> water_tessellation_quality,
+//   GfxWaterWaves -> water_surface_wave_sim_quality.
+// UpscalerScale maps through their Convert-LauncherScaleToIni to upscaler_mode (quality -> quality,
+// balanced -> balanced). DlssPreset has no equivalent here: there is no DLSS-model setting (render::dlss
+// hints the split-default K/M/L models; LARP_DLSS_PRESET is read only by larp-gpu's dlss), and all three
+// presets carry "default" (auto) anyway, so it is skipped and named in the applied line. Console maps to
+// the engine's start-time model only: PS5 Pro rides on Console = "series-x" in Sandwich too, so it is a
+// settings bundle on Series X, not a third model; a preset whose console differs from this run's
+// LARP_CONSOLE (see start::game) logs that the model changes at the next start. Env is empty in all
+// three presets, so no environment entries are applied. Their PresetIniOff / GfxPresetIniKeys sweep is
+// kept (INI_SWEEP below: keys a preset does not name go back to default, vrs_enabled off), so a preset
+// taken after another does not leave the other's ini tweaks standing; their PresetFreeKeys
+// (rt_dynamic_shadows, motion_blur, manual_mip_bias, depth_of_field, vignette) are never touched.
+
+/// One ported preset: its menu name, the console it was made for, and the settings it sets, ours first
+/// (the Gfx rows and UpscalerScale), then its Ini keys.
+struct PresetDef {
+    name: &'static str,
+    console: &'static str,
+    sets: &'static [(&'static str, &'static str)],
+}
+
+/// Feroz's PS5 Pro V2 preset, on the Series X console.
+const PS5_PRO: PresetDef = PresetDef {
+    name: "ps5-pro",
+    console: "series-x",
+    sets: &[
+        ("bvh_quality", "ultra"),
+        ("decal_quality", "default"),
+        ("directional_shadow_quality", "high"),
+        ("global_illumination_quality", "high"),
+        ("grass_lod", "default"),
+        ("shadow_grass_shadows", "medium"),
+        ("imposter_quality", "default"),
+        ("lighting_quality", "medium"),
+        ("local_shadow_quality", "high"),
+        ("lod_scale", "default"),
+        ("mirror_quality", "high"),
+        ("particle_quality", "default"),
+        ("shadow_particle_shadows", "default"),
+        ("pom_quality", "default"),
+        ("reflection_quality", "low"),
+        ("rt_directional_shadows", "default"),
+        ("rt_local_shadows", "default"),
+        ("rt_lod_light_shadows", "on"),
+        ("shadow_soft_shadows", "low"),
+        ("subsurface_scatter_quality", "default"),
+        ("tessellation", "high"),
+        ("texture_streaming_quality", "medium"),
+        ("tree_quality", "medium"),
+        ("tree_tessellation_enabled", "off"),
+        ("volumetrics_quality", "default"),
+        ("water_quality", "default"),
+        ("water_tessellation_quality", "default"),
+        ("water_surface_wave_sim_quality", "high"),
+        ("upscaler_mode", "quality"),
+        ("decoration_resolution_shift", "0"),
+        ("hair_gpu_memory_budget", "high"),
+        ("hair_simulation_quality", "high"),
+        ("lens_flares_screen_res_div_exponent", "2"),
+        ("shadow_alpha_shadow_quality", "high"),
+        ("shadow_alpha_tinted_shadows", "on"),
+        ("texture_quality", "high"),
+        ("timecycle_quality", "medium"),
+        ("vehicle_hd_count", "2"),
+        ("vehicle_max_texture_quality", "ultra"),
+        ("volumetrics_lighting_quality", "medium"),
+        ("water_lighting_quality", "high"),
+        ("water_reflection_ssr", "on"),
+        ("water_simulation_quality", "high"),
+        ("weapon_max_texture_quality", "medium"),
+    ],
+};
+
+/// The game's own Series X settings: every Gfx row at default, DLSS Quality.
+const SERIES_X: PresetDef = PresetDef {
+    name: "series-x",
+    console: "series-x",
+    sets: &[
+        ("bvh_quality", "default"),
+        ("decal_quality", "default"),
+        ("directional_shadow_quality", "default"),
+        ("global_illumination_quality", "default"),
+        ("grass_lod", "default"),
+        ("shadow_grass_shadows", "default"),
+        ("imposter_quality", "default"),
+        ("lighting_quality", "default"),
+        ("local_shadow_quality", "default"),
+        ("lod_scale", "default"),
+        ("mirror_quality", "default"),
+        ("particle_quality", "default"),
+        ("shadow_particle_shadows", "default"),
+        ("pom_quality", "default"),
+        ("reflection_quality", "default"),
+        ("rt_directional_shadows", "default"),
+        ("rt_local_shadows", "default"),
+        ("rt_lod_light_shadows", "default"),
+        ("shadow_soft_shadows", "default"),
+        ("subsurface_scatter_quality", "default"),
+        ("tessellation", "default"),
+        ("texture_streaming_quality", "default"),
+        ("tree_quality", "default"),
+        ("tree_tessellation_enabled", "off"),
+        ("volumetrics_quality", "default"),
+        ("water_quality", "default"),
+        ("water_tessellation_quality", "default"),
+        ("water_surface_wave_sim_quality", "default"),
+        ("upscaler_mode", "quality"),
+    ],
+};
+
+/// The game's own Series S settings: every Gfx row at default, DLSS Balanced.
+const SERIES_S: PresetDef = PresetDef {
+    name: "series-s",
+    console: "series-s",
+    sets: &[
+        ("bvh_quality", "default"),
+        ("decal_quality", "default"),
+        ("directional_shadow_quality", "default"),
+        ("global_illumination_quality", "default"),
+        ("grass_lod", "default"),
+        ("shadow_grass_shadows", "default"),
+        ("imposter_quality", "default"),
+        ("lighting_quality", "default"),
+        ("local_shadow_quality", "default"),
+        ("lod_scale", "default"),
+        ("mirror_quality", "default"),
+        ("particle_quality", "default"),
+        ("shadow_particle_shadows", "default"),
+        ("pom_quality", "default"),
+        ("reflection_quality", "default"),
+        ("rt_directional_shadows", "default"),
+        ("rt_local_shadows", "default"),
+        ("rt_lod_light_shadows", "default"),
+        ("shadow_soft_shadows", "default"),
+        ("subsurface_scatter_quality", "default"),
+        ("tessellation", "default"),
+        ("texture_streaming_quality", "default"),
+        ("tree_quality", "default"),
+        ("tree_tessellation_enabled", "off"),
+        ("volumetrics_quality", "default"),
+        ("water_quality", "default"),
+        ("water_tessellation_quality", "default"),
+        ("water_surface_wave_sim_quality", "default"),
+        ("upscaler_mode", "balanced"),
+    ],
+};
+
+const PRESETS: &[PresetDef] = &[PS5_PRO, SERIES_X, SERIES_S];
+
+/// The ini keys a preset change rewrites even where the preset does not name them (their
+/// $GfxPresetIniKeys): the preset's value where it has one, else default; vrs_enabled off ($PresetIniOff).
+const INI_SWEEP: &[&str] = &[
+    "texture_detail", "tex_lod_scale_global", "ped_max_texture_quality", "ped_prop_max_texture_quality",
+    "vehicle_max_texture_quality", "vehicle_hd_count", "weapon_max_texture_quality", "volumetrics_lighting_quality",
+    "volumetrics_raymarch_resolution_unclamped", "water_lighting_quality", "water_simulation_quality",
+    "water_reflection_ssr", "shadow_alpha_shadow_quality", "shadow_alpha_tinted_shadows", "ssro_sample_count",
+    "water_reflection_res_x", "water_reflection_res_y", "shadow_long_shadows", "directional_screen_space_shadow_quality",
+    "world_height_shadow_quality", "fur_display_quality", "hair_gpu_memory_budget", "hair_simulation_quality",
+    "deepsurface_quality", "alpha_transmission", "vrs_enabled", "map_msaa", "timecycle_quality", "texture_quality",
+    "async_compute_enabled", "damage_models_enabled", "decoration_resolution_shift", "lens_flares_screen_res_div_exponent",
+    "small_cull_threshold", "max_tex_upgrades_per_frame", "graphics_quality_preset",
+];
+
+/// Everything a preset sets, in order: its own settings, then the sweep keys it does not name reset.
+fn preset_sets(name: &str) -> Option<Vec<(&'static str, &'static str)>> {
+    let preset = PRESETS.iter().find(|p| p.name == name)?;
+    let mut sets: Vec<(&'static str, &'static str)> = preset.sets.to_vec();
+    for &key in INI_SWEEP {
+        if !sets.iter().any(|&(k, _)| k == key) {
+            sets.push((key, if key == "vrs_enabled" { "off" } else { "default" }));
+        }
+    }
+    Some(sets)
+}
+
+/// Writes one ini-only key into the settings file, as a stray the title still reads. None of the three
+/// presets needs it today (every ini key they name is a SETTINGS entry here); it is the path for one
+/// that is not.
+fn keep_stray(path: &Path, key: &str, value: &str) -> Result<(), String> {
+    let before = read(path).map_err(|e| format!("it is not kept: {e}"))?;
+    let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
+    file.set(key, value, Page::Untested);
+    write(path, before.as_deref(), &file.text()).map_err(|e| format!("it is not kept: {e}"))
+}
+
+/// Applies a graphics preset as if each of its settings were chosen in the menu: the same path
+/// ([`choose`], so the file, the live tell and the engine's changed list all agree), except that a
+/// setting the environment fixes is skipped and named once below rather than failing the preset.
+/// Called from [`tell`] when the preset is chosen; at load the settings the preset applied already
+/// stand in the file, so there is nothing to apply again.
+fn apply_preset(name: &str) {
+    let Some(preset) = PRESETS.iter().find(|p| p.name == name) else { return };
+    if state().as_ref().is_none() {
+        tracing::info!("settings: graphics_preset = {name}: the settings it applied stand in the file");
+        return;
+    }
+    // (The console model is settled at start, in start::game: only series-s is the small one.)
+    let current = match std::env::var("LARP_CONSOLE") {
+        Ok(which) if which.trim().eq_ignore_ascii_case("series-s") => "series-s",
+        _ => "series-x",
+    };
+    if preset.console != current {
+        if preset.console == "series-s" {
+            tracing::info!(
+                "settings: graphics_preset = {name}: the Series S settings apply now, but this run is Series X; \
+                 the Series S console takes effect at the next start (LARP_CONSOLE=series-s: play.ps1 -Series s, or the environment)"
+            );
+        } else {
+            tracing::info!(
+                "settings: graphics_preset = {name}: the Series X settings apply now, but this run is Series S; \
+                 the Series X console takes effect at the next start (no LARP_CONSOLE=series-s: play.ps1, or the environment)"
+            );
+        }
+    }
+    let path = state().as_ref().map(|s| s.path.clone()).unwrap_or_default();
+    let (mut applied, mut strays, mut skipped) = (0usize, 0usize, Vec::new());
+    for (key, text) in preset_sets(name).unwrap_or_default() {
+        match SETTINGS.iter().find(|d| d.key == key) {
+            Some(def) => match choice(def, text) {
+                Some(pick) => match choose(key, pick) {
+                    Ok(()) => applied += 1,
+                    Err(why) if why.contains("in the environment") => skipped.push(key),
+                    Err(why) => tracing::warn!("settings: graphics_preset = {name}: {key} = {text}: {why}"),
+                },
+                None => tracing::warn!("settings: graphics_preset = {name}: {key} = {text}: no such choice here"),
+            },
+            None => match keep_stray(&path, key, text) {
+                Ok(()) => strays += 1,
+                Err(why) => tracing::warn!("settings: graphics_preset = {name}: {key} = {text}: {why}"),
+            },
+        }
+    }
+    let skipped = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("; skipped, set by the environment: {}", skipped.join(", "))
+    };
+    tracing::info!(
+        "settings: graphics_preset = {name}: {applied} settings applied, {strays} ini-only keys written; \
+         its DLSS model preset skipped (these presets carry the default, and there is no DLSS-model setting here){skipped}"
+    );
 }
 
 /// What the player wants of one thing: what an environment variable says where there is one, else what stands in the file; none where nothing
@@ -392,12 +656,16 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
             "settings: frame_generator = skodar: Streamline must go in before the graphics device is made, so this takes effect at the next start"
         );
     }
-    tell(o);
     if def.target.in_block() && !matches!(def.when, When::Start(_)) {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
-    Ok((s.path.clone(), def))
+    // (Told with the lock let go: a preset's tell chooses its bundle's settings, which take it again.)
+    let told = Opt { def, pick: o.pick, env: o.env, own: o.own };
+    let path = s.path.clone();
+    drop(guard);
+    tell(&told);
+    Ok((path, def))
 }
 
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
@@ -915,6 +1183,84 @@ mod tests {
         let unset = opts("");
         assert_eq!(eff(&unset, Target::Upscaler), None);
         assert_eq!(eff(&unset, Target::RrRaw), None);
+    }
+
+    #[test]
+    fn graphics_preset_bundles_name_only_known_choices() {
+        for name in ["ps5-pro", "series-x", "series-s"] {
+            let sets = preset_sets(name).unwrap();
+            for (key, text) in &sets {
+                let def = SETTINGS.iter().find(|d| d.key == *key).unwrap_or_else(|| panic!("{name}: {key}"));
+                assert!(choice(def, text).is_some(), "{name}: {key} = {text}");
+            }
+            // (Their PresetFreeKeys: personal taste, a preset leaves them.)
+            for free in ["rt_dynamic_shadows", "motion_blur", "manual_mip_bias", "depth_of_field", "vignette"] {
+                assert!(!sets.iter().any(|(k, _)| *k == free), "{name} touches {free}");
+            }
+        }
+        let get = |name: &str, key: &str| preset_sets(name).unwrap().into_iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_owned());
+        assert_eq!(get("ps5-pro", "bvh_quality").as_deref(), Some("ultra"));
+        assert_eq!(get("ps5-pro", "global_illumination_quality").as_deref(), Some("high"));
+        assert_eq!(get("ps5-pro", "reflection_quality").as_deref(), Some("low"));
+        assert_eq!(get("ps5-pro", "rt_lod_light_shadows").as_deref(), Some("on"));
+        assert_eq!(get("ps5-pro", "upscaler_mode").as_deref(), Some("quality"));
+        assert_eq!(get("ps5-pro", "hair_simulation_quality").as_deref(), Some("high"));
+        assert_eq!(get("ps5-pro", "vrs_enabled").as_deref(), Some("off"), "the sweep turns it off");
+        assert_eq!(get("series-x", "global_illumination_quality").as_deref(), Some("default"));
+        assert_eq!(get("series-x", "upscaler_mode").as_deref(), Some("quality"));
+        assert_eq!(get("series-s", "upscaler_mode").as_deref(), Some("balanced"));
+        assert_eq!(get("series-s", "tree_tessellation_enabled").as_deref(), Some("off"));
+        // (A normal menu choice: not idle, so `shown` lists it.)
+        assert!(!idle(setting("graphics_preset")));
+    }
+
+    #[test]
+    fn graphics_preset_applies_its_bundle_and_skips_what_the_environment_says() {
+        let folder = std::env::temp_dir().join(format!("hustler-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+        let pick = |text: &str| setting("graphics_preset").choices.iter().position(|c| c.text == text).unwrap();
+        let value = |key: &str| {
+            let guard = state();
+            guard.as_ref().unwrap().opts.iter().find(|o| o.def.key == key).unwrap().value()
+        };
+        // (PS5 Pro over a performance upscaler mode: the bundle's choices stand, in the options and the file.)
+        *state() = Some(State { path: path.clone(), unread: None, opts: opts("upscaler_mode = performance\n"), output: Some((1920, 1080)), changed: Vec::new() });
+        choose("graphics_preset", Some(pick("ps5-pro"))).unwrap();
+        assert_eq!(value("bvh_quality"), Some(3.0), "ultra");
+        assert_eq!(value("global_illumination_quality"), Some(2.0), "high");
+        assert_eq!(value("reflection_quality"), Some(0.0), "low");
+        assert_eq!(value("upscaler_mode"), Some(2.0 / 3.0), "quality, over performance");
+        assert_eq!(value("hair_simulation_quality"), Some(2.0), "high, an ini key of the preset");
+        assert_eq!(value("vrs_enabled"), Some(0.0), "off, by the sweep");
+        assert_eq!(value("texture_detail"), None, "back to default, by the sweep");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("bvh_quality = ultra") && text.contains("hair_simulation_quality = high") && text.contains("graphics_preset = ps5-pro"), "{text}");
+        // (The same choice with the environment saying the upscaler mode: that one is skipped, the rest applied.)
+        let _ = std::fs::remove_file(&path);
+        let mut all = opts("");
+        all.iter_mut().find(|o| o.def.key == "upscaler_mode").unwrap().env = Some(0.5);
+        *state() = Some(State { path: path.clone(), unread: None, opts: all, output: Some((1920, 1080)), changed: Vec::new() });
+        choose("graphics_preset", Some(pick("ps5-pro"))).unwrap();
+        assert_eq!(value("upscaler_mode"), Some(0.5), "the environment's word stands");
+        assert_eq!(value("bvh_quality"), Some(3.0), "the rest of the bundle applied");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("upscaler_mode = quality"), "the skipped setting is not written: {text}");
+        *state() = None;
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_ini_only_preset_key_goes_in_the_file_as_found() {
+        let folder = std::env::temp_dir().join(format!("hustler-stray-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        let _ = std::fs::remove_file(&path);
+        keep_stray(&path, "some_ini_only_key", "high").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("some_ini_only_key = high"), "{text}");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -105,6 +105,9 @@ pub enum Target {
     /// Which top corner the F9 performance overlay sits in
     /// (`larp_gpu::overlay::ask_panel_side`): 0 left, 1 right.
     PanelSide,
+    /// A console graphics preset, applied as a bundle by the runner when
+    /// chosen: 0 off (no preset), 1 PS5 Pro, 2 Series X, 3 Series S.
+    GraphicsPreset,
 }
 
 impl Target {
@@ -134,6 +137,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("right"),
+            Target::GraphicsPreset => Some("off"),
         }
     }
 
@@ -167,7 +171,8 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
-            | Target::PanelSide => false,
+            | Target::PanelSide
+            | Target::GraphicsPreset => false,
         }
     }
 }
@@ -600,6 +605,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "How reflections are found, only with Ray Reconstruction and raw reflections on. Full traces every ray and looks best. Game looks in the picture first and traces the rest, which is faster.",
         target: Target::ReflectionRays,
         choices: &[c("game", 0.0), c("full", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "graphics_preset",
+        page: Page::Picture,
+        label: "Graphics preset",
+        about: "Console graphics (PS5 Pro, Series X, Series S) in one choice: applied at once; the console model itself changes at the next start.",
+        target: Target::GraphicsPreset,
+        choices: &[c("off", 0.0), c("ps5-pro", 1.0), c("series-x", 2.0), c("series-s", 3.0)],
         when: When::Now,
         env: None,
     },
@@ -1123,6 +1138,24 @@ mod tests {
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert_eq!(def.when, When::Now);
         assert!(lines(def.about, 74) <= 3, "{}", def.about);
+    }
+
+    #[test]
+    fn graphics_preset_is_a_picture_choice_after_the_rr_keys() {
+        let at = |key: &str| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        // (After Reflection rays, so the Beer RR keys stay next to Ray Reconstruction.)
+        assert_eq!(at("graphics_preset"), at("reflection_rays") + 1);
+        let def = SETTINGS.iter().find(|s| s.key == "graphics_preset").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::GraphicsPreset);
+        assert_eq!(def.label, "Graphics preset");
+        assert_eq!(def.env, None);
+        let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("off", 0.0), ("ps5-pro", 1.0), ("series-x", 2.0), ("series-s", 3.0)]);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert_eq!(def.when, When::Now);
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
     }
 
     #[test]
