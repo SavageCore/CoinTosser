@@ -87,15 +87,16 @@
 //!    memory-by-address directory (the root UAV `u253` faults sink), that it
 //!    does not translate, or whose binding data the renderer's reader refuses
 //!    (a root-indexed view, a table entry read at a computed place) are left
-//!    out and counted under `failed`; a pipeline that wants one then does not
+//!    out and counted under `refused`; a pipeline that wants one then does not
 //!    draw. In this game those are a few dozen compute programs around ray
 //!    tracing and structure building -- except where a program written by
 //!    hand stands in for one, in `shaders/replace` here as in
 //!    LarpSandwich_Native's pack tool (`tools/pack` there, whose
 //!    `larp_gpu::pack_piece` this tool follows): those are compiled with
 //!    dxc at pack-build time, never at game run time, and taken over the
-//!    translation where the program traces rays or does not translate at
-//!    all (`shader_replace` in `crates/larp-gpu`).
+//!    translation where the program traces rays, shares an atlas with one
+//!    that does, or does not translate at all (`shader_replace` in
+//!    `crates/larp-gpu`).
 //! 5. Writes `render.pack` sorted by key, then reopens it with the renderer's
 //!    own `Pack` and asks for every usual program, so the printed counts are
 //!    of programs the renderer can actually read.
@@ -848,7 +849,7 @@ fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<Strin
 /// files, else this tree's `shaders/replace` (two folders above the built
 /// tool, or under the working folder). A line for the log; no folder at all
 /// leaves the tool translating as it did, with the programs only a
-/// replacement can make counted under `failed` as before.
+/// replacement can make counted under `refused` as before.
 fn prepare_replacements(jobs: usize) -> String {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -900,6 +901,25 @@ fn prepare_replacements(jobs: usize) -> String {
     }
 }
 
+/// The sun shadow's tile programs: the depth pass and the classifier. With promoted bindings NVIDIA's RTX 40 cards take whole tiles of
+/// 16 x 16 lit pixels for shadowed ones (VODKA 0.7.3; its guard is `pipeline::host`'s, which nothing made from a pack comes through).
+/// (As `larp_gpu::pack_piece::SUN_TILES`, from LarpSandwich_Native b6d1064; this tool's inlined copy of `usual` follows it.)
+const SUN_TILES: [u64; 2] = [0x2f03_a2df_1050_3cef, 0x9991_e29f_eaa2_6e3e];
+
+/// The filters of the traced local shadows' atlas. They trace no rays, but what is written by hand for the programs that do fills the atlas
+/// with bytes of another layout than the console's (`by_hash/code.rs`, issue #2806), and a translation of these would read them wrongly.
+/// (As `larp_gpu::pack_piece::ATLAS_FILTERS`, from LarpSandwich_Native b6d1064.)
+const ATLAS_FILTERS: [u64; 2] = [0xb1eb_5db3_61c1_0621, 0xc078_2359_1d4c_66c0];
+
+fn one_of(hash: &str, all: &[u64]) -> bool {
+    u64::from_str_radix(hash, 16).is_ok_and(|h| all.contains(&h))
+}
+
+/// Whether a program is translated with nothing promoted.
+fn lean(hash: &str, nvidia: bool) -> bool {
+    nvidia && one_of(hash, &SUN_TILES)
+}
+
 struct Done {
     index: usize,
     entries: Vec<EntryOut>,
@@ -949,16 +969,16 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
     };
     // A program written by hand stands in place of the translation's code where
     // `pack_piece::usual` (LarpSandwich_Native's `larp-gpu`) takes it: where the
-    // program traces rays, or does not translate at all. The interface a
-    // replacement binds is the unpromoted translation's, or the one its
-    // `.interface` file makes from the console layout.
+    // program traces rays, shares an atlas with one that does, or does not translate
+    // at all. The interface a replacement binds is the unpromoted translation's, or
+    // the one its `.interface` file makes from the console layout.
     let hex = format!("{:016x}", f.hash);
     let ready = REPLACEMENTS.load(Ordering::Relaxed);
     let written = ready
         && ["vertex", "pixel", "compute", "mesh"]
             .iter()
             .any(|s| larp_gpu::shader_replace::has(&hex, s));
-    let made = match run(false, false) {
+    let made = match run(false, lean(&hex, emit::host_nvidia())) {
         Ok(host) => Some((host, None)),
         Err(why) => {
             let by_hand = ready.then(|| {
@@ -990,9 +1010,10 @@ fn translate_one(index: usize, f: &Found, only: bool) -> Done {
         let mut ours = refused.is_none()
             && larp_gpu::shader_replace::stage_name(by_hand.stage)
                 .is_some_and(|s| larp_gpu::shader_replace::apply(&hex, s, &mut by_hand).is_some());
-        // (Only those that trace rays, and those there is no translation of, as in `pack_piece`.)
+        // (Only those that trace rays, those that share an atlas with them, and those there is no translation of, as in `pack_piece`.)
         ours = ours
             && (untranslated.is_some()
+                || one_of(&hex, &ATLAS_FILTERS)
                 || (SLOT_RTAS..SLOT_RTAS + RTAS_VIEWS).any(|t| by_hand.root_srvs.contains(&t)));
         let host = if ours {
             by_hand
@@ -1339,8 +1360,16 @@ fn run() -> Result<(), String> {
         args.max_file_mb,
         scan.unreadable
     );
+    // Every build of the game has some of these: nothing a PC draws with, and nothing is missing without them
+    // (LarpSandwich_Native 7294279's tally wording, mapped to `classify`'s reasons: a container that is
+    // no DXBC, has no DXIL part, or holds only a stage no PC program has). A malformed native blob
+    // (`native: ...`) is a real refusal, not an expected skip, and keeps its own word.
     for (why, n) in &tally {
-        println!("  skipped {n:>6}  {why}");
+        if why.starts_with("native:") {
+            println!("  refused {n:>6}  {why}");
+        } else {
+            println!("  skipped {n:>6}  {why} (expected, not an error)");
+        }
     }
     if args.scan_only {
         let mut list: Vec<&Found> = scan.found.iter().collect();
@@ -1432,6 +1461,8 @@ fn run() -> Result<(), String> {
         }));
     }
     // The per-program failure lines name one program each; print them grouped by their reason.
+    // These are real errors (a program a PC pipeline wants and cannot have): `refused`, as in
+    // LarpSandwich_Native 7294279's tally, never the expected-skip wording above.
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
     for why in failures.keys() {
         let reason = why.split_once(": ").map_or(why.as_str(), |(_, rest)| rest);
@@ -1441,11 +1472,11 @@ fn run() -> Result<(), String> {
         println!("{text}");
     }
     for (why, n) in reasons.iter().take(20) {
-        println!("failed       {n:>6}  {why}");
+        println!("refused      {n:>6}  {why}");
     }
     if reasons.len() > 20 {
         println!(
-            "failed       {} further reasons not shown",
+            "refused      {} further reasons not shown",
             reasons.len() - 20
         );
     }
@@ -1850,5 +1881,14 @@ mod tests {
         assert_eq!(&found.code[..], b"DXBCfake");
         assert!(pack.program(8, PackStage::Pixel).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_sun_tiles_are_lean_and_only_on_nvidia() {
+        for hash in ["2f03a2df10503cef", "9991e29feaa26e3e"] {
+            assert!(lean(hash, true) && !lean(hash, false), "{hash}");
+        }
+        assert!(!lean("191ecaed66eea3b1", true) && !lean("", true));
+        assert!(one_of("b1eb5db361c10621", &ATLAS_FILTERS) && one_of("c07823591d4c66c0", &ATLAS_FILTERS));
     }
 }
