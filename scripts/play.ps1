@@ -1,8 +1,10 @@
 # Starts the game as it was set up (the folder and series remembered in
 # options.ini), running configure.ps1 first when the game is not set up
 # yet. Started by play.cmd; anything after it on the line goes to the game
-# (e.g. play.cmd -Intro keeps the intro video). While the game is already
-# running from this folder, a second play.cmd stops at once.
+# (e.g. play.cmd -Intro keeps the intro video). options.ini
+# skip_intro = 0 keeps the intro movies instead (default: skipped). While
+# the game is already running from this folder, a second play.cmd stops
+# at once.
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $here 'bin'
@@ -68,6 +70,8 @@ try {
     $series = if ($setup.Series) { $setup.Series } else { 'x' }
     $owned = Get-IniOption $ini 'owned'
     if (-not $owned) { $owned = $OwnedDefault }
+    $intro = Get-IniOption $ini 'skip_intro'
+    $skipIntro = @('0', 'false', 'off', 'no') -notcontains $(if ($null -eq $intro) { '' } else { $intro.Trim().ToLowerInvariant() })
 
     # The launch: remembered folder and series; mods in bin\mods\ load.
     $env:LARP_GAME_DIR = $setup.GameDir
@@ -87,7 +91,11 @@ try {
     }
     Push-Location $here
     try {
-        & $larp -skipToIIS @args 2>&1 | Tee-Object -FilePath (Join-Path $here 'logs\play.log')
+        if ($skipIntro) {
+            & $larp -skipToIIS @args 2>&1 | Tee-Object -FilePath (Join-Path $here 'logs\play.log')
+        } else {
+            & $larp @args 2>&1 | Tee-Object -FilePath (Join-Path $here 'logs\play.log')
+        }
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
     } finally {
         Pop-Location

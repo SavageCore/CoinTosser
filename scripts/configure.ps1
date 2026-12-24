@@ -195,6 +195,7 @@ try {
 } catch { }
 $series = Get-IniOption $iniFile 'series'
 if ($series -notin @('x', 's')) { $series = $seriesDefault }
+if (-not (Get-IniOption $iniFile 'skip_intro')) { Set-IniOption $iniFile 'skip_intro' '1' }
 $wantStart = $false
 if (-not [Console]::IsInputRedirected) {
     Write-Host ''
