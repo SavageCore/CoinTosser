@@ -7,13 +7,17 @@
 //!   engine's own list, which has nothing else in it. Our list ends before them, so everything stays in the engine's order.
 //! * **Listened to** ([`listened`]): what becomes of its lists, buffers, views, the arena and the frame.
 //!
+//! One of them (`ingame_tick`) also holds the title at its frontend while pipelines wait to be made (below):
+//! no input reaches it and its tick waits, until the queue has been empty a while. `LARP_PIPELINE_DEMAND_ONLY=1`
+//! (also `true`/`on`/`yes`, as in larp-more-better) turns the hold off: pipelines are made as they are asked for.
+//!
 //! Nothing here may unwind into the engine: a panic is counted and the call returns.
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::buffers::Buffers;
 use super::clock;
@@ -99,6 +103,134 @@ pub(super) fn base() -> Option<usize> {
 
 pub(super) fn pipelines_waiting() -> u64 {
     STATE.get().map_or(0, |s| s.r.programs.waiting())
+}
+
+// ---------------------------------------------------------------------------
+// Holding the title at its frontend until the pipelines are made.
+// ---------------------------------------------------------------------------
+
+/// The title is on its frontend screens: the byte the input code reads for the same question
+/// (`hustler-input`'s mouselook and vehicle read it too), at this offset in the title's image.
+const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
+/// How long the queue must have been empty before a hold ends (larp-more-better's `HOLD_EMPTY`).
+const HOLD_EMPTY: Duration = Duration::from_secs(3);
+/// How often a parked tick looks again.
+const PARK_POLL: Duration = Duration::from_millis(10);
+/// How long a parked tick waits without the waiting count changing before it gives the hold up.
+const PARK_STUCK: Duration = Duration::from_secs(120);
+
+/// Whether the hold is off (`LARP_PIPELINE_DEMAND_ONLY=1`; see the file's head).
+fn demand_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| demand_only_value(std::env::var("LARP_PIPELINE_DEMAND_ONLY").ok().as_deref()))
+}
+
+fn demand_only_value(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on" | "yes"))
+}
+
+/// The hold engaged: pipelines are waiting for the title's frontend, or the queue has not yet been
+/// empty for [`HOLD_EMPTY`]. Pure, so the whole of it is tested below.
+fn hold_next(holding: bool, waiting: u64, empty_for: Duration) -> bool {
+    waiting > 0 || (holding && empty_for < HOLD_EMPTY)
+}
+
+/// Whether the title is held at its frontend.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+/// Since when the queue was last seen empty at the frontend; the tick thread (and a parked tick) keeps it.
+static HOLD_EMPTY_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// A hold given up on ([`park_while_holding`]) stays given up until the queue is seen empty once.
+static HOLD_GAVE_UP: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title is on its frontend screens.
+pub(super) fn frontend_active() -> bool {
+    STATE.get().is_some_and(|s| {
+        // SAFETY: the title's image, mapped for good by `install`'s contract, and its own frontend byte.
+        s.base != 0 && unsafe { get::<u8>(s.base + UI_FRONTEND_ACTIVE) } != 0
+    })
+}
+
+/// Whether the title is kept at its frontend ([`observe_hold`]): no input gets to it
+/// (`super::holding_input`, asked by the input's host) and its tick waits ([`park_while_holding`]).
+pub(super) fn holding_input() -> bool {
+    !demand_only() && HOLDING.load(Relaxed) && frontend_active()
+}
+
+/// The tick's look at the queue: engages the hold at the frontend while pipelines wait, ends it
+/// [`HOLD_EMPTY`] after the queue empties, and ends it at once off the frontend. Whether the
+/// title is held now.
+fn observe_hold(waiting: u64, frontend: bool, now: Instant) -> bool {
+    if demand_only() {
+        HOLDING.store(false, Relaxed);
+        *HOLD_EMPTY_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return false;
+    }
+    if waiting == 0 {
+        // (A queue that drained resets a hold given up on.)
+        HOLD_GAVE_UP.store(false, Relaxed);
+    }
+    if !frontend {
+        HOLDING.store(false, Relaxed);
+        *HOLD_EMPTY_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return false;
+    }
+    let empty_for = {
+        let mut since = HOLD_EMPTY_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting > 0 {
+            *since = None;
+            Duration::ZERO
+        } else {
+            since.get_or_insert(now).elapsed()
+        }
+    };
+    let before = HOLDING.load(Relaxed);
+    let held = !HOLD_GAVE_UP.load(Relaxed) && hold_next(before, waiting, empty_for);
+    HOLDING.store(held, Relaxed);
+    if held && !before {
+        tracing::info!(waiting, "PC renderer: pipelines are being made; the title is held at its frontend until they are built");
+    } else if before && !held {
+        tracing::info!("PC renderer: every queued pipeline is made; the title goes on from its frontend");
+    }
+    held
+}
+
+/// Whether a parked tick may go on: off the frontend, the queue drained, or no progress for [`PARK_STUCK`].
+fn park_ends(waiting: u64, frontend: bool, unchanged_for: Duration) -> bool {
+    !frontend || waiting == 0 || unchanged_for >= PARK_STUCK
+}
+
+/// Waits, on the tick thread, until the queued pipelines are made. The workers that make them are
+/// threads of this renderer's own ([`super::pipelines`]: a waiting one takes its queue's next and calls
+/// `CreatePipelineState` on the device, over programs already in memory), so nothing they do waits for
+/// a tick, a frame or the title, and none of them can be waiting on the parked thread: the queue drains
+/// under a parked tick, and nothing new is asked for meanwhile, because nothing draws. The frontend
+/// byte is re-read each time round, as is the count; a count that does not change for [`PARK_STUCK`]
+/// gives the hold up instead of holding the title for ever.
+fn park_while_holding(first: u64) {
+    let (mut waiting, mut unchanged_since) = (first, Instant::now());
+    loop {
+        std::thread::sleep(PARK_POLL);
+        let now = Instant::now();
+        let frontend = frontend_active();
+        let waiting_now = pipelines_waiting();
+        if waiting_now != waiting {
+            (waiting, unchanged_since) = (waiting_now, now);
+        }
+        observe_hold(waiting_now, frontend, now);
+        if park_ends(waiting_now, frontend, unchanged_since.elapsed()) {
+            if frontend && waiting_now > 0 {
+                // (The only way here still waiting at the frontend: nothing progressed for `PARK_STUCK`.)
+                HOLD_GAVE_UP.store(true, Relaxed);
+                HOLDING.store(false, Relaxed);
+                *HOLD_EMPTY_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                tracing::warn!(
+                    waiting = waiting_now,
+                    "PC renderer: no pipeline finished for {PARK_STUCK:?} while the title was held at its frontend; the hold is given up"
+                );
+            }
+            return;
+        }
+    }
 }
 
 pub(super) fn pictures_given_up() -> u64 {
@@ -1095,7 +1227,18 @@ extern "system" fn frame_ends() -> u64 {
 
 /// One frame of the game in play: Reflex sleeps the update thread and stamps the simulation's
 /// start before it, and its end after it ([`super::reflex`]; `larp_game::hooks::Hooks::ingame_tick`).
+/// While pipelines wait at the frontend the tick waits with them first ([`park_while_holding`]), so
+/// no Reflex pair is begun for ticks that do not run: the one that runs keeps exactly one.
 extern "system" fn ingame_tick(state: usize) -> usize {
+    if !demand_only() {
+        // (Nothing here may unwind into the engine, as everywhere in this file.)
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let waiting = pipelines_waiting();
+            if observe_hold(waiting, frontend_active(), Instant::now()) {
+                park_while_holding(waiting);
+            }
+        }));
+    }
     super::reflex::tick_begin();
     let result = original!(O_INGAME_TICK, fn(usize) -> usize, state);
     super::reflex::tick_end();
@@ -1353,4 +1496,45 @@ pub(super) unsafe fn install(base: usize, r: Arc<Renderer>, lists: Arc<Submissio
     }
     tracing::info!("PC renderer: {} functions of the engine's are replaced or watched", table.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_hold_engages_on_waiting_and_ends_after_the_queue_is_empty_a_while() {
+        // Off, and nothing waiting, however long empty: off.
+        assert!(!hold_next(false, 0, Duration::ZERO));
+        assert!(!hold_next(false, 0, Duration::from_secs(99)));
+        // The first waiting pipeline engages it, and it stays while any wait.
+        assert!(hold_next(false, 1, Duration::ZERO));
+        assert!(hold_next(true, 7, Duration::ZERO));
+        // An empty queue: the hold counts the empty time out, then ends.
+        assert!(hold_next(true, 0, Duration::ZERO));
+        assert!(hold_next(true, 0, HOLD_EMPTY - Duration::from_millis(1)));
+        assert!(!hold_next(true, 0, HOLD_EMPTY));
+        assert!(!hold_next(true, 0, Duration::from_secs(99)));
+        // A fresh batch during the empty time keeps (or puts) it on at once.
+        assert!(hold_next(true, 1, HOLD_EMPTY - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_parked_tick_ends_on_an_empty_queue_off_the_frontend_or_no_progress() {
+        assert!(!park_ends(3, true, Duration::ZERO));
+        assert!(!park_ends(3, true, PARK_STUCK - Duration::from_secs(1)));
+        assert!(park_ends(0, true, Duration::ZERO), "drained");
+        assert!(park_ends(3, false, Duration::ZERO), "off the frontend");
+        assert!(park_ends(3, true, PARK_STUCK), "no progress for long enough");
+    }
+
+    #[test]
+    fn demand_only_reads_larp_more_betters_names() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!demand_only_value(value), "{value:?}");
+        }
+        for value in [Some("1"), Some("true"), Some("on"), Some("yes"), Some(" 1 ")] {
+            assert!(demand_only_value(value), "{value:?}");
+        }
+    }
 }

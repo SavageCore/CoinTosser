@@ -64,9 +64,11 @@ fn shader_toast() -> bool {
 }
 
 /// Whether the compiling banner shows: a batch worth showing (a handful
-/// made in play would only flash it), and the toast not turned off.
-fn banner_visible(waiting: u64) -> bool {
-    waiting >= 10 && shader_toast()
+/// made in play would only flash it), or the title held at its frontend
+/// waiting for its pipelines (the player is kept there, so they see why,
+/// however few are left), and the toast not turned off.
+fn banner_visible(waiting: u64, holding: bool) -> bool {
+    (waiting >= 10 || holding) && shader_toast()
 }
 
 /// The compiling banner: what is being made, and how many are waiting.
@@ -396,7 +398,7 @@ impl Panels {
         }
         let figures_due = figures > 0 && (another || figures != self.figures || self.next.is_none_or(|next| now >= next));
         let waiting = render::pipelines_waiting();
-        let banner_now = banner_visible(waiting);
+        let banner_now = banner_visible(waiting, render::holding_input());
         let banner_changed = match (self.banner, banner_now) {
             (None, false) => false,
             (Some(shown), true) => shown != waiting,
@@ -534,8 +536,10 @@ mod tests {
 
     #[test]
     fn the_compiling_banner_shows_a_batch_worth_showing() {
-        assert!(!banner_visible(0) && !banner_visible(9));
-        assert!(banner_visible(10) && banner_visible(1234));
+        assert!(!banner_visible(0, false) && !banner_visible(9, false));
+        assert!(banner_visible(10, false) && banner_visible(1234, false));
+        // Held at the frontend: shown however few are left, and at none, while the queue's empty time runs out.
+        assert!(banner_visible(0, true) && banner_visible(9, true));
         let text = compiling_page(1234).text().join("|");
         assert!(text.contains("Compiling pipelines") && text.contains("1234"), "{text}");
     }

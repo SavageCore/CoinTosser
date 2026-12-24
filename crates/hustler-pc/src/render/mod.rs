@@ -124,6 +124,12 @@ pub fn pipelines_waiting() -> u64 {
     hooks::pipelines_waiting()
 }
 
+/// Whether the title is held at its frontend until the queued pipelines are made (`hooks`): it gets
+/// no input meanwhile, and its tick waits. Off with `LARP_PIPELINE_DEMAND_ONLY=1`.
+pub(crate) fn holding_input() -> bool {
+    hooks::holding_input()
+}
+
 /// How many bytes of the card's memory are in pictures that the engine gave up and that are not gone yet.
 pub(crate) fn pictures_given_up() -> u64 {
     hooks::pictures_given_up()
