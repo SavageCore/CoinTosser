@@ -344,7 +344,7 @@ fn verify_signature(path: &Path) -> Result<(), String> {
         fn WinVerifyTrust(window: *mut c_void, action: *const Guid, data: *mut TrustData) -> i32;
     }
     /// `WINTRUST_ACTION_GENERIC_VERIFY_V2`.
-    const GENERIC_VERIFY_V2: Guid = Guid(0x00aac56b, 0xcd44, 0x11d0, [0x8c, 0x2e, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee]);
+    const GENERIC_VERIFY_V2: Guid = Guid(0x00aac56b, 0xcd44, 0x11d0, [0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee]);
     let name = wide(path);
     let mut file = FileInfo { size: size_of::<FileInfo>() as u32, path: name.as_ptr(), file: std::ptr::null_mut(), subject: std::ptr::null() };
     let mut data = TrustData {
