@@ -97,6 +97,13 @@ fn variable(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|text| !text.trim().is_empty())
 }
 
+/// The input is kept from the game while a panel has it, or while the title is held at its frontend
+/// until its queued pipelines are made ([`render::holding_input`]): the frame then feeds it nothing
+/// (pads and keys read for our panels all the same, so nothing is buffered into a press afterwards).
+fn input_held_out() -> bool {
+    panels::open() || render::holding_input()
+}
+
 /// The game as the system is told of it.
 fn game(at: &Folders) -> Result<Game, String> {
     // The engine has its settings for two consoles, and asks which of them it is on: the larger one's are the usual, `LARP_CONSOLE=series-s` asks for
@@ -176,7 +183,7 @@ fn set_up() -> Result<Option<usize>, String> {
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
-    let host = hustler_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open };
+    let host = hustler_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: input_held_out };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
         engine::threads::recording_threads(base);
