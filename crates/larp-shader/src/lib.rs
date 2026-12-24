@@ -89,9 +89,15 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/direct.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
+        // The HDR join (Sandwich 165078c): its code and the DXIL text it replays are translator
+        // sources like any other, so a changed join re-keys every kept translation.
+        include_str!("emit/hdr_join.rs"),
+        include_str!("emit/hdr_lower.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
+        include_str!("emit/join.rs"),
+        include_str!("emit/join/hdr_join.ll"),
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),

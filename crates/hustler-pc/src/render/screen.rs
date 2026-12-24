@@ -23,7 +23,7 @@ use windows::core::{BOOL, Interface};
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{frames, pictures};
+use super::{frames, hdr, pictures};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -211,6 +211,8 @@ impl State {
         // (More than one over the picture never comes.)
         let over = planes.iter().enumerate().find(|&(i, _)| i != under).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
         let size = [picture.title.width as u32, picture.title.height];
+        let bright = planes[under].colours == BRIGHT;
+        hdr::shows(bright);
         let window = match &self.chain {
             Some(chain) => chain.window,
             None => {
@@ -229,6 +231,7 @@ impl State {
             self.air.settle(&self.queue)?;
             chain.change(&self.device, size, format)?;
         }
+        chain.colours(bright);
         // Skodar's, where Streamline's swap chain is in and frames are asked
         // for: the dispatch DLSS evaluated this frame gave its depth and
         // motion vectors to copy (see `super::dlss::Captured`), and the
@@ -255,7 +258,7 @@ impl State {
         let read = unsafe {
             barrier(&list, buffer, Use::Shown, Use::Target);
             let laid = Laid {
-                under: Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT },
+                under: Part { texture: &picture.resource, format, bright },
                 over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
                 white: chain.white,
             };
@@ -277,7 +280,7 @@ impl State {
                 list.CopyResource(&set.depth, cap.depth.viewed(false, 0));
                 list.CopyResource(&set.vectors, cap.vectors.viewed(false, 0));
                 let bare = Laid {
-                    under: Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT },
+                    under: Part { texture: &picture.resource, format, bright },
                     over: None,
                     white: chain.white,
                 };
@@ -636,6 +639,8 @@ struct Chain {
     targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
     /// As [`Laid::white`].
     white: f32,
+    /// Its colours are those of a screen in HDR, as Windows was told last.
+    bright: bool,
 }
 
 impl Chain {
@@ -680,7 +685,7 @@ impl Chain {
             }
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, bright: false }
         };
         chain.take(device)?;
         tracing::info!(
@@ -722,6 +727,16 @@ impl Chain {
         self.take(device)?;
         tracing::info!("PC renderer: the window shows {}x{} of format {} now", size[0], size[1], format.0);
         Ok(())
+    }
+
+    /// What is drawn from here on is made for a screen in HDR, or is not (Sandwich 165078c):
+    /// the panels' white follows `hdr_paper_white`, and Windows is told on a change only, so an
+    /// ordinary run never touches the swap chain's colours.
+    fn colours(&mut self, bright: bool) {
+        self.white = if bright { hdr::white() } else { 0.0 };
+        if std::mem::replace(&mut self.bright, bright) != bright {
+            hdr::colours(&self.swap, bright);
+        }
     }
 
     /// Whether a present goes past the screen's refresh. Pictures larger than the screen the window is on now are left to the desktop, which makes them

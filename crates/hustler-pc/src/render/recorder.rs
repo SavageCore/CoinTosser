@@ -32,6 +32,7 @@ use super::kept::Kept;
 use super::clock;
 use super::crash;
 use super::layouts::{Bound, Range, Tracker};
+use super::hdr;
 use super::listing;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
@@ -2105,6 +2106,7 @@ impl Recorder {
                     Source::QuadMask => quad,
                     Source::WindowNight => crate::engine::weather::window_night_word(),
                     Source::RawShifts => shifts,
+                    Source::Other(what @ hdr::FIRST..=hdr::LAST) => hdr::word(what),
                     Source::Other(what) => {
                         r.why(&format!("a program wants a word of kind {what:#x}"));
                         0

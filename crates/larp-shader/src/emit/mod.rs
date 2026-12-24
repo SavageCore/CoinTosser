@@ -125,6 +125,9 @@ mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+/// Where the player's HDR tone mapping goes into a composite and a blit (Sandwich 165078c).
+pub mod hdr_join;
+mod join;
 mod lower;
 mod made;
 mod meshexact;
@@ -388,7 +391,7 @@ pub use shader::{
     SAMPLER_SPACE, SHIFT_PACK_SHIFT, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS,
     SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, TABLE_SLOT_MASK,
     USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
-    USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_WINDOW_NIGHT, VIEW_INTEGER, VIEW_SIGNED,
+    USER_HDR, USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_WINDOW_NIGHT, VIEW_INTEGER, VIEW_SIGNED,
     VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,
     view_heap_limit, view_title_limit,
     RING_SIZE, SLOT_RING, SLOT_WORDS,

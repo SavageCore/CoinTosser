@@ -74,6 +74,13 @@ taken — binaries do not belong in git):
   blob written under a different place assignment is never read back.
 - **The shader pack is made here** — `tools/pack-builder` rebuilds `render.pack` from your game
   copy (see the gaps below); no hand-carried prebuilt pack is needed.
+- **HDR10 with RenoDX tone mapping** — with `hdr = on` (Windows HDR is switched on while the game
+  runs, if the display has it), the picture can be tone mapped and graded before the HUD with
+  RenoDRT/RenoDX-style mappers and the `hdr_*` settings (peak and paper-white nits, exposure,
+  highlights/shadows, contrast, saturation, black floor, vignette, and the RenoDX rows). The join
+  is compiled into the composite programs when the pack is built (`tools/build-hdr-join.ps1`
+  regenerates it), so an existing pack needs rebuilding once for these settings to do anything;
+  with `hdr_tonemap = off` (or HDR off) the picture is the game's own, as before.
 - **F9 figures** — the title's own rate leads, with the presented rate in brackets while frame
   generation runs; the full page also shows the internal render size.
 - **Setup scripts** — `play.cmd` configures on first run (native folder picker into

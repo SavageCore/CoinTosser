@@ -145,12 +145,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hustler_pc::render::bindings::Bindings;
 use hustler_pc::render::desc::Stage as PackStage;
+use hustler_pc::render::plan::Source;
 use hustler_pc::render::joined;
 use hustler_pc::render::pack::Pack;
 use larp_game::sgd5;
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS, SLOT_RT_COUNTS, USER_RTAS};
 use larp_shader::emit::{self, HostShader};
 use larp_shader::{Container, FourCC, HwStage, RootType};
+
+/// The HDR words the joined programs read are the renderer's (`render::hdr::FIRST`, Sandwich
+/// 165078c): the pack tool and the game must agree on the code or the words go nowhere.
+const _: () = assert!(larp_shader::emit::USER_HDR == hustler_pc::render::hdr::FIRST);
 
 /// Pack stage numbers, in the order of `render/pack.rs`'s `STAGES`.
 const STAGE_QUAD: u8 = 0;
@@ -1696,6 +1701,20 @@ fn run() -> Result<(), String> {
         joined_held,
         pack_path.display()
     );
+    // Which of the HDR programs took the player's words (Sandwich 165078c's pack report):
+    // every program is translated afresh here, so the join is in or out by what its sites matched.
+    let hdr_taken = larp_shader::emit::hdr_join::ALL
+        .iter()
+        .filter(|&&hash| {
+            entries.iter().any(|e| {
+                e.hash == hash
+                    && e.stage == STAGE_PIXEL
+                    && e.form == FORM_USUAL
+                    && Bindings::read(&e.bindings).is_ok_and(|b| b.words.iter().any(|w| w.1 == Source::Other(hustler_pc::render::hdr::FIRST)))
+            })
+        })
+        .count();
+    println!("HDR settings: {hdr_taken} of {} programs take them", larp_shader::emit::hdr_join::ALL.len());
     for note in joined_notes.iter().take(20) {
         println!("joined       not made: {note}");
     }

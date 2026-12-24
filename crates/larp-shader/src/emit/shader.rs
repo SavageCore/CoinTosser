@@ -406,6 +406,12 @@ pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
 /// detailed-interior and distant-window programs (`emit::window_rooms`);
 /// 0x113 here, where 0x10c..0x112 are the native-form words (`emit::mod`).
 pub const USER_WINDOW_NIGHT: u32 = 0x113;
+/// `RootType::Other` codes of the host's words for the picture on a screen in HDR (Sandwich
+/// 165078c, `emit::hdr_join`): 26 codes for as many numbers, in the order of
+/// `shaders/hdr/join.hlsl`'s constants, at the same 0x140 Sandwich took. Free here: ours uses
+/// 0x100..0x114 for its own words (above and `emit::mod`'s native-form words), so no existing
+/// allocation moves.
+pub const USER_HDR: u32 = 0x140;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

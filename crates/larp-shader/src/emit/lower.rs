@@ -27,6 +27,9 @@ pub(super) mod intersect;
 /// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
 #[path = "rayquery.rs"]
 mod rayquery;
+/// The tone mapping of a picture for a screen in HDR, a child module likewise (Sandwich 165078c).
+#[path = "hdr_lower.rs"]
+mod hdr_lower;
 /// Typed buffer accesses that move 16-bit halves, a child module likewise.
 #[path = "halves.rs"]
 mod halves;
@@ -1348,6 +1351,10 @@ struct Lower<'a> {
     /// (`window_rooms`, larp-more-better #437): SSA values live in their
     /// defining block, so a block change remakes them.
     window_gains: Option<(usize, [V; 3])>,
+    /// Where the player's HDR settings go in (`super::hdr_join`, Sandwich 165078c).
+    hdr_sites: super::hdr_join::Sites,
+    /// What is written goes here instead (the HDR flag a join needs, made on the spot).
+    capture: Option<Vec<V>>,
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
@@ -4361,6 +4368,8 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             window_gains: None,
+            hdr_sites: super::hdr_join::sites(x.p, super::by_hash::current_hash()),
+            capture: None,
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
@@ -5268,6 +5277,7 @@ impl<'a> Lower<'a> {
                     }
                     return Err(e);
                 }
+                self.hdr_after(b, i);
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
@@ -8280,6 +8290,10 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        if let Some(values) = &mut self.capture {
+            values.push(x);
+            return;
+        }
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -14874,6 +14888,7 @@ impl<'a> Lower<'a> {
                     return float(self, a);
                 }
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
+                let bb = self.hdr_finite(bb);
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
@@ -17634,6 +17649,7 @@ impl<'a> Lower<'a> {
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
+        let mut join_sampler = None;
         let rs = if sample {
             let ss = self
                 .descriptors
@@ -17655,6 +17671,7 @@ impl<'a> Lower<'a> {
                 None => vec![self.handle(site, ss, true, sprops)?],
             };
             let sh = shs[0];
+            join_sampler = (shs.len() == 1).then_some(sh);
             // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
             // signed (programmable offsets: gathers only).
             let offset_word = name.ends_with("_o");
@@ -18215,6 +18232,9 @@ impl<'a> Lower<'a> {
                     _ => p[0],
                 })
                 .collect();
+        }
+        if !*d16 && !int_load {
+            xs = self.hdr_sampled((b, i), h, join_sampler, xs)?;
         }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
