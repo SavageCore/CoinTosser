@@ -69,7 +69,7 @@ const CONTROLS: [Control; 10] = [
     Control {
         key: "KeyboardDriving",
         label: "Driving with the keyboard",
-        about: "W and S for gas and brake, Shift and Ctrl to lean, Space for the handbrake. F5 changes it while you play.",
+        about: "W and S for gas and brake, Shift and Ctrl to lean, Space for the handbrake. F11 changes it while you play.",
         now: || switch(mnk::keyboard_driving_setting()),
         set: |to| done(mnk::set_keyboard_driving(to == 1)),
     },
