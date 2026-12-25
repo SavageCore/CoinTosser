@@ -183,6 +183,7 @@ struct Args {
     max_file_mb: u64,
     scan_only: bool,
     only_hash: Vec<u64>,
+    compile_replacements: bool,
     no_probe: bool,
     no_view_limits: bool,
 }
@@ -192,7 +193,8 @@ fn usage() -> ! {
         "usage: pack-builder <game-dir|file> --out <dir> [--pipelines <file>] [--jobs N] \
          [--max-file-mb N] [--no-probe] [--no-view-limits]\n\
          \x20      pack-builder <game-dir|file> --scan-only\n\
-         \x20      pack-builder <game-dir|file> --only-hash <hash>[,<hash>] [--out <dir>]"
+         \x20      pack-builder <game-dir|file> --only-hash <hash>[,<hash>] [--out <dir>]\n\
+         \x20      pack-builder --compile-replacements  (compile the hand-written replacements beside this tool)"
     );
     std::process::exit(2);
 }
@@ -232,6 +234,7 @@ fn parse_args() -> Args {
                 });
             }
             "--scan-only" => a.scan_only = true,
+            "--compile-replacements" => a.compile_replacements = true,
             "--no-probe" => a.no_probe = true,
             "--no-view-limits" => a.no_view_limits = true,
             "--only-hash" => {
@@ -256,7 +259,7 @@ fn parse_args() -> Args {
             }
         }
     }
-    if a.root.as_os_str().is_empty() {
+    if a.root.as_os_str().is_empty() && !a.compile_replacements {
         usage();
     }
     a
@@ -850,13 +853,13 @@ fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<Strin
 /// tool, or under the working folder). A line for the log; no folder at all
 /// leaves the tool translating as it did, with the programs only a
 /// replacement can make counted under `refused` as before.
-fn prepare_replacements(jobs: usize) -> String {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+/// Where the hand-written replacement sources are: the folder
+/// `$LARP_SHADER_REPLACE` names when it holds `.hlsl` files, else this
+/// tree's `shaders/replace` (two folders above the built tool, or under
+/// the working folder).
+fn replacement_sources(exe_dir: &Path) -> Option<PathBuf> {
     let env_dir = std::env::var_os("LARP_SHADER_REPLACE").map(PathBuf::from);
-    let sources = match &env_dir {
+    match &env_dir {
         Some(dir) if has_replacement_sources(dir) => Some(dir.clone()),
         Some(_) => None,
         None => {
@@ -864,7 +867,15 @@ fn prepare_replacements(jobs: usize) -> String {
             let here = PathBuf::from("shaders/replace");
             [repo, here].into_iter().find(|d| has_replacement_sources(d))
         }
-    };
+    }
+}
+
+fn prepare_replacements(jobs: usize) -> String {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let sources = replacement_sources(&exe_dir);
     if let Some(sources) = &sources {
         let beside = exe_dir.join("shader-replace");
         let out = if writable_dir(&beside) {
@@ -1337,6 +1348,22 @@ fn setup_host(no_probe: bool, no_view_limits: bool) -> String {
 
 fn run() -> Result<(), String> {
     let args = parse_args();
+    if args.compile_replacements {
+        // Release packaging: compile the hand-written replacements beside
+        // this tool (bin\shader-replace) so a release tree needs no sources.
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let sources = replacement_sources(&exe_dir).ok_or("no replacement sources found (shaders/replace)")?;
+        let jobs = args
+            .jobs
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+            .max(1);
+        let line = compile_replacements(&sources, &exe_dir.join("shader-replace"), jobs)?;
+        println!("replacements  {line}");
+        return Ok(());
+    }
     let started = std::time::Instant::now();
     let mut scan = scan(&args.root, args.max_file_mb);
     let mut tally = BTreeMap::new();

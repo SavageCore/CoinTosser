@@ -72,6 +72,11 @@ try {
     if (-not $owned) { $owned = $OwnedDefault }
     $intro = Get-IniOption $ini 'skip_intro'
     $skipIntro = @('0', 'false', 'off', 'no') -notcontains $(if ($null -eq $intro) { '' } else { $intro.Trim().ToLowerInvariant() })
+    $packFile = Join-Path $bin 'render.pack'
+    $builderFile = Join-Path $bin 'pack-builder.exe'
+    if ((Test-Path -LiteralPath $packFile) -and (Test-Path -LiteralPath $builderFile) -and ((Get-Item -LiteralPath $builderFile).LastWriteTime -gt (Get-Item -LiteralPath $packFile).LastWriteTime)) {
+        Write-Host '  (the shader pack predates this build: run configure.cmd once to rebuild it — HDR tone mapping and the sun-shadow fixes need the new pack)' -ForegroundColor Yellow
+    }
 
     # The launch: remembered folder and series; mods in bin\mods\ load.
     $env:LARP_GAME_DIR = $setup.GameDir

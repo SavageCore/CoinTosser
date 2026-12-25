@@ -470,9 +470,21 @@ fn bundled_dir(dir: &Path) -> bool {
     dir.canonicalize().is_ok_and(|path| path == default)
 }
 
-/// The usable files, read by [`open`] at the start.
+/// The usable files, read by [`open`] at the start. When the folder was not
+/// opened (a release tree without a `shader-replace` folder, say), this is
+/// empty rather than a panic in every translation worker: programs only a
+/// replacement can make are then simply left out, as before replacements.
 fn files() -> &'static Replacements {
-    FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
+    static EMPTY: std::sync::OnceLock<Replacements> = std::sync::OnceLock::new();
+    match FOLDER.get() {
+        Some(Ok(files)) => files,
+        _ => EMPTY.get_or_init(|| Replacements {
+            files: HashMap::new(),
+            alike: HashMap::new(),
+            pack: None,
+            shadow_od: OnceLock::new(),
+        }),
+    }
 }
 
 /// A deterministic digest of every active shader replacement (bytes, `.views`,

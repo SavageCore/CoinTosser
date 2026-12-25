@@ -129,6 +129,7 @@ dependencies = [
  "larp-game",
  "larp-loader",
  "larp-pe",
+ "larp-shader",
  "memchr",
  "tracing",
  "windows",

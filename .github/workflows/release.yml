@@ -53,6 +53,14 @@ jobs:
           cargo rustc --release --locked -p hustler-game --bin hustler -- -C target-cpu=${{ matrix.cpu }}
           cargo rustc --release --locked -p pack-builder -- -C target-cpu=${{ matrix.cpu }}
 
+      # The hand-written replacements, precompiled beside the tools: a
+      # release tree has no shader sources, so pack-builder cannot compile
+      # them at configure time there.
+      - name: Compile replacement shaders
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & target/release/pack-builder.exe --compile-replacements
+
       - name: Stage package
         run: |
           $ErrorActionPreference = 'Stop'
@@ -60,7 +68,10 @@ jobs:
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force "$stage/bin/mods", "$stage/scripts" | Out-Null
           Copy-Item target/release/hustler.exe, target/release/hustler_game.dll, target/release/pack-builder.exe "$stage/bin/"
-          Copy-Item configure.cmd, play.cmd, fix-stutter.cmd, no-low-addresses-fix.cmd, README.md $stage/
+          if (Test-Path target/release/shader-replace) {
+            Copy-Item target/release/shader-replace "$stage/bin/shader-replace" -Recurse
+          }
+          Copy-Item configure.cmd, play.cmd, fix-stutter.cmd, no-low-addresses-fix.cmd, README.md, LICENSE $stage/
           Copy-Item scripts/say.ps1, scripts/get-d3d12.ps1, scripts/get-nvidia-dlss.ps1, scripts/get-sdl3.ps1, scripts/get-streamline.ps1, scripts/get-xess.ps1, scripts/configure.ps1, scripts/play.ps1 "$stage/scripts/"
           $listing = @('render.pipelines', 'bin/render.pipelines') | Where-Object { Test-Path $_ } | Select-Object -First 1
           if ($listing) {

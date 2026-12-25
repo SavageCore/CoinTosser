@@ -127,6 +127,26 @@ pub(crate) fn range() -> Option<[f32; 3]> {
     Some([screens[0], most, screens[2].min(most)])
 }
 
+/// Whether the pack carries the HDR-joined forms (every one of
+/// `larp_shader::emit::hdr_join::ALL` reads the HDR words). A pack built
+/// before the join landed has the plain forms instead: drawing those into
+/// a PQ swap chain is black, so HDR stays off for the run (the words read
+/// nothing either way) and the log says to rebuild the pack. Called once
+/// at install, after the settings have been told (`ask`).
+pub(crate) fn pack_ready(pack: &super::pack::Pack) -> bool {
+    let ready = larp_shader::emit::hdr_join::ALL.iter().all(|&hash| {
+        pack.find(hash, super::desc::Stage::Pixel)
+            .is_some_and(|p| p.bindings.words.iter().any(|w| w.1 == super::plan::Source::Other(FIRST)))
+    });
+    if !ready && ON.load(Relaxed) {
+        ON.store(false, Relaxed);
+        tracing::warn!(
+            "HDR: this shader pack predates the HDR join, so HDR stays off this run; rebuild the pack (configure.cmd) to use it"
+        );
+    }
+    ready
+}
+
 /// `DXGI_OUTPUT_DESC1`. (The crate has it only with all of GDI.)
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -418,5 +438,36 @@ mod tests {
         let end = d.name.iter().position(|&c| c == 0).unwrap();
         let name = String::from_utf16_lossy(&d.name[..end]);
         println!("{name}: colours {}, {} to {} nits, {} all over; HDR (can, is on, asked the new way): {:?}", d.colours.0, d.darkest, d.brightest, d.all_over, target_of(&name).and_then(state_of));
+    }
+
+    #[test]
+    fn a_pack_without_the_hdr_join_is_not_ready() {
+        use super::super::bindings::tests::{Data, PIXEL};
+        use super::super::pack::tests::written;
+        // A word from ours at the HDR base: from = FROM_US (6) + FIRST (0x140).
+        let mut joined = Data::of(PIXEL);
+        joined.words = vec![[0, 0, 6 + FIRST, 0]];
+        let plain = Data::of(PIXEL);
+        let with_join: Vec<(u64, u8, u8, Vec<u8>, Vec<u8>)> = larp_shader::emit::hdr_join::ALL
+            .iter()
+            .map(|&hash| (hash, 2, 0, joined.written(), b"code".to_vec()))
+            .collect();
+        let without_join: Vec<(u64, u8, u8, Vec<u8>, Vec<u8>)> = larp_shader::emit::hdr_join::ALL
+            .iter()
+            .map(|&hash| (hash, 2, 0, plain.written(), b"code".to_vec()))
+            .collect();
+        let open = |name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)]| {
+            let path = std::env::temp_dir().join(format!("hustler_pc_hdr_test-{name}-{}.pack", std::process::id()));
+            std::fs::write(&path, written(programs)).unwrap();
+            let pack = super::super::pack::Pack::open(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            pack
+        };
+        ask(Some(1.0));
+        assert!(pack_ready(&open("joined", &with_join)));
+        assert!(ON.load(Relaxed), "a ready pack leaves HDR as asked");
+        assert!(!pack_ready(&open("plain", &without_join)));
+        assert!(!ON.load(Relaxed), "a pack without the join turns HDR off for the run");
+        ask(None);
     }
 }

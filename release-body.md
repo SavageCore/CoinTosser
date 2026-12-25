@@ -2,6 +2,12 @@
 
 Native PC runner for your own Xbox Series copy of GTA VI (build 1.0.2.1). No game files included.
 
+## What's new in v0.1.5
+
+- HDR switching is safe with any pack: a shader pack built before the HDR join now keeps HDR off for that run (with a warning in the log) instead of showing a black world. Rebuild the pack with `configure.cmd` to use HDR tone mapping — `play.cmd` also warns you when the pack predates the build.
+- Fixed pack building from the release package: the hand-written replacement shaders now ship precompiled in `bin\shader-replace\`, and pack building degrades gracefully (no panic) where no replacements folder exists.
+- `LARP_LOAD_DLLS`/`VICTORY_LOAD_DLLS` listed DLLs now load (used by benchmark harnesses such as VIrage).
+
 ## What's new in v0.1.4
 
 - Sun-shadow shader fixes (the blocky 16×16 dark squares) and the pack take-over that goes with them — ported from LarpSandwich Native's shader work (v0.1.2–v0.1.6), all replacement shaders now compiled from source in the pack builder.
