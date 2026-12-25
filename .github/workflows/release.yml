@@ -49,17 +49,14 @@ jobs:
           # this Intel runner) stay generic; only our crates get the CPU
           # flag, via cargo rustc scoped to each final target.
           cargo build --release --locked -p hustler-game -p pack-builder
+          # The hand-written replacements, precompiled beside the tools: a
+          # release tree has no shader sources, so pack-builder cannot compile
+          # them at configure time there. With the generic binary, before the
+          # per-CPU rebuild: a znver4 binary need not start on this runner.
+          & target/release/pack-builder.exe --compile-replacements
           cargo rustc --release --locked -p hustler-game --lib -- -C target-cpu=${{ matrix.cpu }}
           cargo rustc --release --locked -p hustler-game --bin hustler -- -C target-cpu=${{ matrix.cpu }}
           cargo rustc --release --locked -p pack-builder -- -C target-cpu=${{ matrix.cpu }}
-
-      # The hand-written replacements, precompiled beside the tools: a
-      # release tree has no shader sources, so pack-builder cannot compile
-      # them at configure time there.
-      - name: Compile replacement shaders
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & target/release/pack-builder.exe --compile-replacements
 
       - name: Stage package
         run: |
