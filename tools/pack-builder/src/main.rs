@@ -774,6 +774,7 @@ fn writable_dir(dir: &Path) -> bool {
 /// time, so the game itself never compiles anything. Returns a line for the
 /// log; a source that fails to compile is left out with its reason.
 fn compile_replacements(sources: &Path, out: &Path, jobs: usize) -> Result<String, String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut include = None;
     if let Some(shaders) = sources.parent() {
         newest_include(shaders, &mut include);
